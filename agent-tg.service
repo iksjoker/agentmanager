@@ -1,0 +1,15 @@
+[Unit]
+Description=Telegram Controller for Antigravity & Gemini Agents
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/xyron/Projects/AgentManager
+EnvironmentFile=/home/xyron/Projects/AgentManager/.env
+ExecStart=/home/xyron/Projects/AgentManager/agent-controller
+Restart=always
+RestartSec=5
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/home/xyron/.local/bin:/home/xyron/.gemini/antigravity/bin
+
+[Install]
+WantedBy=default.target

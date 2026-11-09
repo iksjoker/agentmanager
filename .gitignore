@@ -1,0 +1,22 @@
+# Sensitive environment secrets
+.env
+*.local.env
+
+# Compiled binaries
+agent-controller
+agent-controller.exe
+agent-manager
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Test artifacts and binaries
+*.test
+__debug_bin*
+
+# OS specific files
+.DS_Store
+Thumbs.db
+*.swp
+*~

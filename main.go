@@ -1,0 +1,1535 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"html"
+	"io"
+	"log"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
+)
+
+// ModelConfig описывает конфигурацию модели и режим работы (agentapi или прямой CLI pipe).
+type ModelConfig struct {
+	ID        string
+	Name      string
+	Provider  string   // "antigravity-api", "antigravity", "gemini", "local"
+	Command   string   // Бинарник для запуска
+	Args      []string // Аргументы запуска (или имя модели для agentapi)
+	IsDefault bool
+}
+
+var ansiRegex = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]|\x1b\].*?\x07`)
+var uuidRegex = regexp.MustCompile(`[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`)
+
+func stripANSI(s string) string {
+	return ansiRegex.ReplaceAllString(s, "")
+}
+
+func resolveAgentAPIBin() string {
+	if p, err := exec.LookPath("agentapi"); err == nil {
+		return p
+	}
+	home, _ := os.UserHomeDir()
+	candidates := []string{
+		filepath.Join(home, ".gemini", "antigravity", "bin", "agentapi"),
+		filepath.Join(home, ".gemini", "antigravity", "bin", "agentapi.cmd"),
+		filepath.Join(home, ".gemini", "antigravity", "bin", "agentapi.exe"),
+		filepath.Join(home, ".gemini", "antigravity-ide", "bin", "agentapi"),
+		filepath.Join(home, ".gemini", "antigravity-ide", "bin", "agentapi.cmd"),
+		filepath.Join(home, ".gemini", "antigravity-ide", "bin", "agentapi.exe"),
+	}
+	for _, c := range candidates {
+		if st, err := os.Stat(c); err == nil && !st.IsDir() {
+			return c
+		}
+	}
+	return "agentapi"
+}
+
+func resolveAgyBin() string {
+	if p, err := exec.LookPath("agy"); err == nil {
+		return p
+	}
+	home, _ := os.UserHomeDir()
+	candidates := []string{
+		filepath.Join(home, ".local", "bin", "agy"),
+		filepath.Join(home, ".local", "bin", "agy.cmd"),
+		filepath.Join(home, ".local", "bin", "agy.exe"),
+		filepath.Join(home, "AppData", "Local", "Programs", "antigravity", "bin", "agy.cmd"),
+		filepath.Join(home, "AppData", "Local", "Programs", "antigravity", "bin", "agy.exe"),
+		"/usr/local/bin/agy",
+		"/usr/bin/agy",
+	}
+	for _, c := range candidates {
+		if st, err := os.Stat(c); err == nil && !st.IsDir() {
+			return c
+		}
+	}
+	return "agy"
+}
+
+func defaultModels(defaultBin string) map[string]ModelConfig {
+	agentAPIBin := resolveAgentAPIBin()
+	agyBin := resolveAgyBin()
+	if defaultBin != "" {
+		agyBin = defaultBin
+	}
+
+	return map[string]ModelConfig{
+		"flash": {
+			ID:        "flash",
+			Name:      "Gemini 3.8 Flash (Medium) — agy CLI",
+			Provider:  "agy",
+			Command:   agyBin,
+			Args:      []string{"--dangerously-skip-permissions", "--model", "gemini-3.8-flash-medium", "--output-format", "stream-json"},
+			IsDefault: true,
+		},
+		"pro": {
+			ID:       "pro",
+			Name:     "Gemini 4 Argon High — agy CLI",
+			Provider: "agy",
+			Command:  agyBin,
+			Args:     []string{"--dangerously-skip-permissions", "--model", "gemini-4-argon-high", "--output-format", "stream-json"},
+		},
+		"claude": {
+			ID:       "claude",
+			Name:     "Claude Sonnet 5.5 — agy CLI",
+			Provider: "agy",
+			Command:  agyBin,
+			Args:     []string{"--dangerously-skip-permissions", "--model", "claude-sonnet-5-5-medium", "--output-format", "stream-json"},
+		},
+		"flash-lite": {
+			ID:       "flash-lite",
+			Name:     "Gemini 3.8 Flash Low — agy CLI",
+			Provider: "agy",
+			Command:  agyBin,
+			Args:     []string{"--dangerously-skip-permissions", "--model", "gemini-3.8-flash-low", "--output-format", "stream-json"},
+		},
+		"ide-pro": {
+			ID:       "ide-pro",
+			Name:     "Antigravity IDE Bridge (agentapi)",
+			Provider: "antigravity-api",
+			Command:  agentAPIBin,
+			Args:     []string{"pro"},
+		},
+		"local-qwen": {
+			ID:       "local-qwen",
+			Name:     "Local Qwen (Ollama Fallback)",
+			Provider: "local",
+			Command:  "ollama",
+			Args:     []string{"run", "qwen2.5-coder"},
+		},
+	}
+}
+
+type transcriptEntry struct {
+	StepIndex int    `json:"step_index"`
+	Source    string `json:"source"`
+	Type      string `json:"type"`
+	Status    string `json:"status"`
+	Content   string `json:"content"`
+	ToolCalls []struct {
+		Name string            `json:"name"`
+		Args map[string]string `json:"args"`
+	} `json:"tool_calls"`
+}
+
+// AgentManager управляет как нативными сессиями Antigravity (через agentapi + transcript_full.jsonl),
+// так и прямыми дочерними CLI-процессами (через Stdin/Stdout pipes).
+type AgentManager struct {
+	workDir        string
+	brainDir       string
+	models         map[string]ModelConfig
+	currentModel   ModelConfig
+	conversationID string
+	watcherStop    chan struct{}
+	lastStepIndex  int
+	lastFileOffset int64
+
+	cmd       *exec.Cmd
+	stdin     io.WriteCloser
+	mu        sync.Mutex
+	isRunning bool
+	startedAt time.Time
+	onOutput  func(text string)
+	onHTML    func(htmlText string)
+	onExit    func(err error)
+}
+
+func NewAgentManager(workDir string, models map[string]ModelConfig, onOutput func(string), onHTML func(string), onExit func(error)) *AgentManager {
+	defaultModel := models["pro"]
+	for _, m := range models {
+		if m.IsDefault {
+			defaultModel = m
+			break
+		}
+	}
+	home, _ := os.UserHomeDir()
+	brainDir := filepath.Join(home, ".gemini", "antigravity", "brain")
+
+	return &AgentManager{
+		workDir:        workDir,
+		brainDir:       brainDir,
+		models:         models,
+		currentModel:   defaultModel,
+		lastStepIndex:  -1,
+		lastFileOffset: 0,
+		onOutput:       onOutput,
+		onHTML:         onHTML,
+		onExit:         onExit,
+	}
+}
+
+// AttachConversation подключает менеджер к существующему диалогу Antigravity и запускает слежение за его логом.
+func (m *AgentManager) AttachConversation(convID string, skipExisting bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.stopWatcherLocked()
+	m.conversationID = convID
+	m.isRunning = true
+	if m.startedAt.IsZero() {
+		m.startedAt = time.Now()
+	}
+
+	if skipExisting {
+		m.lastStepIndex, m.lastFileOffset = m.initExistingOffset(convID)
+	} else {
+		m.lastStepIndex = -1
+		m.lastFileOffset = 0
+	}
+
+	stopCh := make(chan struct{})
+	m.watcherStop = stopCh
+	go m.watchTranscript(convID, stopCh)
+	return nil
+}
+
+func (m *AgentManager) stopWatcherLocked() {
+	if m.watcherStop != nil {
+		close(m.watcherStop)
+		m.watcherStop = nil
+	}
+}
+
+// transcriptPath возвращает путь к компактному логу (transcript.jsonl), который значительно легче
+// и быстрее для парсинга, или fallback на transcript_full.jsonl.
+func (m *AgentManager) transcriptPath(convID string) string {
+	compact := filepath.Join(m.brainDir, convID, ".system_generated", "logs", "transcript.jsonl")
+	if _, err := os.Stat(compact); err == nil {
+		return compact
+	}
+	return filepath.Join(m.brainDir, convID, ".system_generated", "logs", "transcript_full.jsonl")
+}
+
+func (m *AgentManager) initExistingOffset(convID string) (int, int64) {
+	path := m.transcriptPath(convID)
+	f, err := os.Open(path)
+	if err != nil {
+		return -1, 0
+	}
+	defer f.Close()
+
+	maxStep := -1
+	var offset int64 = 0
+	reader := bufio.NewReader(f)
+	for {
+		line, err := reader.ReadBytes('\n')
+		offset += int64(len(line))
+		if len(bytes.TrimSpace(line)) > 0 {
+			var entry transcriptEntry
+			if jsonErr := json.Unmarshal(line, &entry); jsonErr == nil {
+				if entry.StepIndex > maxStep {
+					maxStep = entry.StepIndex
+				}
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	return maxStep, offset
+}
+
+func (m *AgentManager) watchTranscript(convID string, stopCh <-chan struct{}) {
+	ticker := time.NewTicker(1 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-ticker.C:
+			m.pollTranscript(convID)
+		}
+	}
+}
+
+func (m *AgentManager) pollTranscript(convID string) {
+	path := m.transcriptPath(convID)
+	st, err := os.Stat(path)
+	if err != nil {
+		return
+	}
+
+	m.mu.Lock()
+	currentOffset := m.lastFileOffset
+	// Оптимизация производительности: если размер файла не изменился, мгновенно выходим без I/O и аллокаций
+	if st.Size() <= currentOffset {
+		m.mu.Unlock()
+		return
+	}
+	m.mu.Unlock()
+
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+
+	if currentOffset > 0 {
+		if _, err := f.Seek(currentOffset, io.SeekStart); err != nil {
+			_, _ = f.Seek(0, io.SeekStart)
+			currentOffset = 0
+		}
+	}
+
+	reader := bufio.NewReader(f)
+	bytesRead := currentOffset
+	for {
+		line, err := reader.ReadBytes('\n')
+		bytesRead += int64(len(line))
+		if len(bytes.TrimSpace(line)) > 0 {
+			var entry transcriptEntry
+			if jsonErr := json.Unmarshal(line, &entry); jsonErr == nil {
+				m.mu.Lock()
+				alreadySeen := entry.StepIndex <= m.lastStepIndex
+				if !alreadySeen {
+					m.lastStepIndex = entry.StepIndex
+				}
+				m.mu.Unlock()
+
+				if !alreadySeen {
+					m.formatAndSendStep(entry)
+				}
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+
+	m.mu.Lock()
+	m.lastFileOffset = bytesRead
+	m.mu.Unlock()
+}
+
+func (m *AgentManager) formatAndSendStep(entry transcriptEntry) {
+	if entry.Source != "MODEL" || entry.Type != "PLANNER_RESPONSE" {
+		return
+	}
+
+	if entry.Status == "ERROR" {
+		if m.onHTML != nil {
+			m.onHTML(fmt.Sprintf("⚠️ <b>Ошибка агента (шаг %d):</b>\n<pre>%s</pre>",
+				entry.StepIndex, html.EscapeString(entry.Content)))
+		}
+		return
+	}
+
+	var toolsSummary []string
+	for _, tc := range entry.ToolCalls {
+		summary := strings.Trim(tc.Args["toolSummary"], `"`)
+		if summary == "" {
+			summary = strings.Trim(tc.Args["toolAction"], `"`)
+		}
+		if summary != "" {
+			toolsSummary = append(toolsSummary, fmt.Sprintf("🔧 <i>%s</i> (<code>%s</code>)",
+				html.EscapeString(summary), html.EscapeString(tc.Name)))
+		} else {
+			toolsSummary = append(toolsSummary, fmt.Sprintf("🔧 <code>%s</code>", html.EscapeString(tc.Name)))
+		}
+	}
+
+	content := strings.TrimSpace(entry.Content)
+	if len(toolsSummary) > 0 && m.onHTML != nil {
+		m.onHTML(strings.Join(toolsSummary, "\n"))
+	}
+	if content != "" {
+		if m.onHTML != nil {
+			m.onHTML(fmt.Sprintf("🤖 <b>Ответ агента:</b>\n%s", html.EscapeString(content)))
+		} else if m.onOutput != nil {
+			m.onOutput(content)
+		}
+	}
+}
+
+// Start запускает сессию агента (либо подготавливает режим agentapi, либо стартует дочерний процесс).
+func (m *AgentManager) Start() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.startLocked()
+}
+
+func (m *AgentManager) startLocked() error {
+	if m.currentModel.Provider == "agy" || m.currentModel.Provider == "antigravity-api" {
+		m.isRunning = true
+		if m.startedAt.IsZero() {
+			m.startedAt = time.Now()
+		}
+		if m.currentModel.Provider == "antigravity-api" && m.conversationID != "" && m.watcherStop == nil {
+			stopCh := make(chan struct{})
+			m.watcherStop = stopCh
+			go m.watchTranscript(m.conversationID, stopCh)
+		}
+		return nil
+	}
+
+	if m.isRunning && m.cmd != nil && m.cmd.Process != nil {
+		return fmt.Errorf("агент уже запущен (PID %d)", m.cmd.Process.Pid)
+	}
+
+	cmd := exec.Command(m.currentModel.Command, m.currentModel.Args...)
+	cmd.Dir = m.workDir
+	cmd.Env = append(os.Environ(), "TERM=dumb", "NO_COLOR=1")
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return fmt.Errorf("ошибка открытия stdin pipe: %w", err)
+	}
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return fmt.Errorf("ошибка открытия stdout pipe: %w", err)
+	}
+
+	cmd.Stderr = cmd.Stdout
+
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		return fmt.Errorf("не удалось запустить %q: %w", m.currentModel.Command, err)
+	}
+
+	m.cmd = cmd
+	m.stdin = stdin
+	m.isRunning = true
+	m.startedAt = time.Now()
+
+	go m.streamOutput(stdout)
+	go m.waitProcess(cmd)
+
+	return nil
+}
+
+func (m *AgentManager) streamOutput(r io.ReadCloser) {
+	ch := make(chan string, 64)
+
+	go func() {
+		defer close(ch)
+		buf := make([]byte, 4096)
+		for {
+			n, err := r.Read(buf)
+			if n > 0 {
+				ch <- string(buf[:n])
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	var buffer strings.Builder
+	ticker := time.NewTicker(1500 * time.Millisecond)
+	defer ticker.Stop()
+
+	flush := func() {
+		if buffer.Len() == 0 {
+			return
+		}
+		clean := stripANSI(buffer.String())
+		buffer.Reset()
+		if strings.TrimSpace(clean) != "" && m.onOutput != nil {
+			m.onOutput(clean)
+		}
+	}
+
+	for {
+		select {
+		case chunk, ok := <-ch:
+			if !ok {
+				flush()
+				return
+			}
+			buffer.WriteString(chunk)
+			if buffer.Len() >= 2500 {
+				flush()
+			}
+		case <-ticker.C:
+			flush()
+		}
+	}
+}
+
+func (m *AgentManager) waitProcess(cmd *exec.Cmd) {
+	err := cmd.Wait()
+
+	m.mu.Lock()
+	isCurrent := m.cmd == cmd
+	wasRunning := m.isRunning
+	if isCurrent {
+		m.isRunning = false
+		m.stdin = nil
+	}
+	m.mu.Unlock()
+
+	if isCurrent && wasRunning && m.onExit != nil {
+		m.onExit(err)
+	}
+}
+
+// IsRunning возвращает признак активности агента или слежения за сессией.
+func (m *AgentManager) IsRunning() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.isRunning
+}
+
+// CurrentModelName возвращает человекочитаемое название активной модели.
+func (m *AgentManager) CurrentModelName() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.currentModel.Name
+}
+
+// CurrentModel возвращает конфигурацию активной модели.
+func (m *AgentManager) CurrentModel() ModelConfig {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.currentModel
+}
+
+func (m *AgentManager) runAgyPrompt(prompt string) error {
+	m.mu.Lock()
+	modelCfg := m.currentModel
+	convID := m.conversationID
+	workDir := m.workDir
+	m.isRunning = true
+	m.startedAt = time.Now()
+	m.mu.Unlock()
+
+	var args []string
+	args = append(args, modelCfg.Args...)
+	if convID != "" {
+		args = append(args, "--conversation", convID)
+	}
+	args = append(args, "-p", prompt)
+
+	cmd := exec.Command(modelCfg.Command, args...)
+	cmd.Dir = workDir
+	cmd.Env = os.Environ()
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		m.mu.Lock()
+		m.isRunning = false
+		m.mu.Unlock()
+		return fmt.Errorf("ошибка stdout pipe agy: %w", err)
+	}
+	cmd.Stderr = cmd.Stdout
+
+	m.mu.Lock()
+	m.cmd = cmd
+	m.mu.Unlock()
+
+	if err := cmd.Start(); err != nil {
+		m.mu.Lock()
+		m.cmd = nil
+		m.isRunning = false
+		m.mu.Unlock()
+		return fmt.Errorf("не удалось запустить agy (%s): %w", modelCfg.Command, err)
+	}
+
+	reader := bufio.NewReader(stdout)
+	var finalResponse string
+
+	for {
+		line, err := reader.ReadBytes('\n')
+		if len(line) > 0 {
+			var ev struct {
+				Event          string `json:"event"`
+				ConversationID string `json:"conversation_id"`
+				StepUpdate     *struct {
+					StepIndex int    `json:"step_index"`
+					State     string `json:"state"`
+					StepType  string `json:"step_type"`
+					ToolName  string `json:"tool_name"`
+					ToolInfo  *struct {
+						Name       string         `json:"name"`
+						Parameters map[string]any `json:"parameters"`
+						Output     string         `json:"output"`
+					} `json:"tool_info"`
+					TextDelta string `json:"text_delta"`
+				} `json:"step_update"`
+				Result *struct {
+					ConversationID string `json:"conversation_id"`
+					Status         string `json:"status"`
+					Response       string `json:"response"`
+				} `json:"result"`
+			}
+
+			if jsonErr := json.Unmarshal(line, &ev); jsonErr == nil {
+				if ev.Event == "init" && ev.ConversationID != "" {
+					m.mu.Lock()
+					if m.conversationID == "" {
+						m.conversationID = ev.ConversationID
+						if m.onHTML != nil {
+							m.onHTML(fmt.Sprintf("🆕 <b>Сессия agy CLI создана:</b> <code>%s</code>", html.EscapeString(ev.ConversationID)))
+						}
+					}
+					m.mu.Unlock()
+				}
+
+				if ev.StepUpdate != nil {
+					su := ev.StepUpdate
+					if su.StepType == "tool" && su.State == "ACTIVE" {
+						desc := su.ToolName
+						if su.ToolInfo != nil && su.ToolInfo.Parameters != nil {
+							if cmdVal, ok := su.ToolInfo.Parameters["CommandLine"].(string); ok && cmdVal != "" {
+								desc = fmt.Sprintf("Команда: <code>%s</code>", html.EscapeString(cmdVal))
+							} else if fileVal, ok := su.ToolInfo.Parameters["TargetFile"].(string); ok && fileVal != "" {
+								desc = fmt.Sprintf("Файл: <code>%s</code>", html.EscapeString(filepath.Base(fileVal)))
+							} else if pathVal, ok := su.ToolInfo.Parameters["AbsolutePath"].(string); ok && pathVal != "" {
+								desc = fmt.Sprintf("Просмотр: <code>%s</code>", html.EscapeString(filepath.Base(pathVal)))
+							}
+						}
+						toolMsg := fmt.Sprintf("🔧 <b>%s</b> (<code>%s</code>)", desc, html.EscapeString(su.ToolName))
+						if m.onHTML != nil {
+							m.onHTML(toolMsg)
+						}
+					}
+				}
+
+				if ev.Result != nil {
+					if ev.Result.ConversationID != "" {
+						m.mu.Lock()
+						m.conversationID = ev.Result.ConversationID
+						m.mu.Unlock()
+					}
+					if ev.Result.Response != "" {
+						finalResponse = strings.TrimSpace(ev.Result.Response)
+					}
+				}
+			} else {
+				txt := strings.TrimSpace(stripANSI(string(line)))
+				if txt != "" && !strings.HasPrefix(txt, "jetski:") {
+					finalResponse += txt + "\n"
+				}
+			}
+		}
+
+		if err != nil {
+			break
+		}
+	}
+
+	waitErr := cmd.Wait()
+
+	m.mu.Lock()
+	m.cmd = nil
+	m.isRunning = false
+	m.mu.Unlock()
+
+	if strings.TrimSpace(finalResponse) != "" {
+		if m.onHTML != nil {
+			m.onHTML(fmt.Sprintf("🤖 <b>Ответ агента:</b>\n%s", html.EscapeString(finalResponse)))
+		} else if m.onOutput != nil {
+			m.onOutput(finalResponse)
+		}
+	} else if waitErr != nil {
+		return fmt.Errorf("agy завершился с кодом ошибки: %w", waitErr)
+	}
+
+	return nil
+}
+
+// SendPrompt отправляет промпт либо через agy CLI, либо через agentapi (new-conversation / send-message), либо в Stdin pipe.
+func (m *AgentManager) SendPrompt(prompt string) error {
+	m.mu.Lock()
+	provider := m.currentModel.Provider
+	modelCfg := m.currentModel
+	convID := m.conversationID
+	workDir := m.workDir
+	m.mu.Unlock()
+
+	if provider == "agy" {
+		return m.runAgyPrompt(prompt)
+	}
+
+	if provider == "antigravity-api" {
+		m.mu.Lock()
+		// Автоматически возобновляем статус и слежение за транскриптом, если было остановлено
+		if !m.isRunning || m.watcherStop == nil {
+			m.isRunning = true
+			if m.startedAt.IsZero() {
+				m.startedAt = time.Now()
+			}
+			if convID != "" && m.watcherStop == nil {
+				stopCh := make(chan struct{})
+				m.watcherStop = stopCh
+				go m.watchTranscript(convID, stopCh)
+			}
+		}
+		m.mu.Unlock()
+
+		modelArg := "pro"
+		if len(modelCfg.Args) > 0 {
+			modelArg = modelCfg.Args[0]
+		}
+
+		if convID == "" {
+			cmd := exec.Command(modelCfg.Command, "new-conversation", "--model="+modelArg, prompt)
+			cmd.Dir = workDir
+			out, err := cmd.CombinedOutput()
+			outStr := strings.TrimSpace(string(out))
+			if err != nil {
+				return fmt.Errorf("agentapi new-conversation: %w (%s)", err, outStr)
+			}
+			foundID := uuidRegex.FindString(outStr)
+			if foundID == "" {
+				return fmt.Errorf("не удалось извлечь ID диалога из ответа agentapi: %s", outStr)
+			}
+			_ = m.AttachConversation(foundID, false)
+			if m.onHTML != nil {
+				m.onHTML(fmt.Sprintf("🆕 <b>Создана сессия Antigravity:</b> <code>%s</code> (модель: <code>%s</code>)",
+					html.EscapeString(foundID), html.EscapeString(modelArg)))
+			}
+			return nil
+		}
+
+		cmd := exec.Command(modelCfg.Command, "send-message", convID, prompt)
+		cmd.Dir = workDir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("agentapi send-message: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	}
+
+	m.mu.Lock()
+	// Для прямого CLI-процесса (gemini, ollama, test): если процесс не запущен, АВТОМАТИЧЕСКИ запускаем
+	if !m.isRunning || m.stdin == nil || m.cmd == nil || m.cmd.Process == nil {
+		if err := m.startLocked(); err != nil {
+			m.mu.Unlock()
+			return fmt.Errorf("не удалось автоматически запустить агента: %w", err)
+		}
+		// Даем процессу небольшую паузу на инициализацию дескрипторов
+		time.Sleep(250 * time.Millisecond)
+	}
+
+	stdin := m.stdin
+	m.mu.Unlock()
+
+	if stdin == nil {
+		return fmt.Errorf("ошибка: stdin недоступен после автозапуска агента")
+	}
+
+	_, err := io.WriteString(stdin, prompt+"\n")
+	return err
+}
+
+func stopProcess(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	if runtime.GOOS == "windows" {
+		_ = cmd.Process.Kill()
+		return
+	}
+	_ = cmd.Process.Signal(os.Interrupt)
+	done := make(chan struct{})
+	go func() {
+		for i := 0; i < 20; i++ {
+			if err := cmd.Process.Signal(syscall.Signal(0)); err != nil {
+				close(done)
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		_ = cmd.Process.Kill()
+	}
+}
+
+// Stop останавливает слежение за сессией или завершает дочерний CLI-процесс.
+func (m *AgentManager) Stop() error {
+	m.mu.Lock()
+	m.stopWatcherLocked()
+	if !m.isRunning || m.cmd == nil || m.cmd.Process == nil {
+		m.isRunning = false
+		m.mu.Unlock()
+		return nil
+	}
+	cmd := m.cmd
+	stdin := m.stdin
+	m.isRunning = false
+	m.stdin = nil
+	m.cmd = nil
+	m.mu.Unlock()
+
+	if stdin != nil {
+		_ = stdin.Close()
+	}
+
+	stopProcess(cmd)
+	return nil
+}
+
+// Reset сбрасывает текущую сессию (очищает conversationID для создания нового диалога или перезапускает процесс).
+func (m *AgentManager) Reset() error {
+	_ = m.Stop()
+	m.mu.Lock()
+	m.conversationID = ""
+	m.lastStepIndex = -1
+	m.lastFileOffset = 0
+	m.mu.Unlock()
+	return m.Start()
+}
+
+// SwitchModel переключает пресет модели.
+func (m *AgentManager) SwitchModel(modelID string) (ModelConfig, error) {
+	m.mu.Lock()
+	target, exists := m.models[modelID]
+	wasRunning := m.isRunning
+	oldProvider := m.currentModel.Provider
+	if exists {
+		m.currentModel = target
+		// Если меняем модель внутри agy или agentapi, сбрасываем conversationID, чтобы следующий промпт создал сессию с новой моделью
+		if target.Provider == "agy" || target.Provider == "antigravity-api" {
+			m.stopWatcherLocked()
+			m.conversationID = ""
+			m.lastStepIndex = -1
+			m.lastFileOffset = 0
+		}
+	}
+	m.mu.Unlock()
+
+	if !exists {
+		return ModelConfig{}, fmt.Errorf("неизвестная модель: %s", modelID)
+	}
+
+	if wasRunning && oldProvider != "agy" && oldProvider != "antigravity-api" {
+		_ = m.Stop()
+		if err := m.Start(); err != nil {
+			return target, fmt.Errorf("модель изменена, но не удалось запустить процесс: %w", err)
+		}
+	}
+
+	return target, nil
+}
+
+// GetLatestConversation возвращает ID последнего обновленного диалога Antigravity.
+func (m *AgentManager) GetLatestConversation() string {
+	entries, err := os.ReadDir(m.brainDir)
+	if err != nil {
+		return ""
+	}
+	var latestID string
+	var latestTime time.Time
+	for _, e := range entries {
+		if !e.IsDir() || !uuidRegex.MatchString(e.Name()) {
+			continue
+		}
+		tPath := m.transcriptPath(e.Name())
+		if st, err := os.Stat(tPath); err == nil {
+			if st.ModTime().After(latestTime) {
+				latestTime = st.ModTime()
+				latestID = e.Name()
+			}
+		}
+	}
+	return latestID
+}
+
+// ListRecentConversations возвращает список последних диалогов в ~/.gemini/antigravity/brain.
+func (m *AgentManager) ListRecentConversations(limit int) []string {
+	entries, err := os.ReadDir(m.brainDir)
+	if err != nil {
+		return nil
+	}
+	type convItem struct {
+		id      string
+		modTime time.Time
+	}
+	var items []convItem
+	for _, e := range entries {
+		if !e.IsDir() || !uuidRegex.MatchString(e.Name()) {
+			continue
+		}
+		tPath := m.transcriptPath(e.Name())
+		if st, err := os.Stat(tPath); err == nil {
+			items = append(items, convItem{id: e.Name(), modTime: st.ModTime()})
+		}
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].modTime.After(items[j].modTime)
+	})
+	if len(items) > limit {
+		items = items[:limit]
+	}
+	res := make([]string, 0, len(items))
+	for _, it := range items {
+		res = append(res, fmt.Sprintf("<code>/attach %s</code> (обновлён %s)",
+			it.id, it.modTime.Format("15:04:05")))
+	}
+	return res
+}
+
+// StatusInfo возвращает диагностику процесса, памяти, активной сессии Antigravity и статуса Git.
+func (m *AgentManager) StatusInfo() string {
+	m.mu.Lock()
+	running := m.isRunning
+	model := m.currentModel
+	convID := m.conversationID
+	var pid int
+	var uptime time.Duration
+	if running && m.cmd != nil && m.cmd.Process != nil {
+		pid = m.cmd.Process.Pid
+		uptime = time.Since(m.startedAt).Round(time.Second)
+	} else if running && !m.startedAt.IsZero() {
+		uptime = time.Since(m.startedAt).Round(time.Second)
+	}
+	m.mu.Unlock()
+
+	var sb strings.Builder
+	if model.Provider == "agy" {
+		sb.WriteString("🟢 <b>Режим:</b> Автономный CLI-агент (<code>agy</code> без запуска GUI)\n")
+		if convID != "" {
+			sb.WriteString(fmt.Sprintf("• <b>ID сессии диалога:</b> <code>%s</code>\n", html.EscapeString(convID)))
+		} else {
+			sb.WriteString("• <b>Сессия диалога:</b> <i>будет начата при следующем сообщении</i>\n")
+		}
+		if running && pid > 0 {
+			sb.WriteString(fmt.Sprintf("• <b>Выполняется шаг (PID):</b> <code>%d</code> (Uptime: <code>%s</code>)\n", pid, uptime))
+		} else {
+			sb.WriteString("• <b>Состояние:</b> Готов к приему команд (в покое 0% CPU)\n")
+		}
+		sb.WriteString(fmt.Sprintf("• <b>Память контроллера (RSS):</b> <code>%s</code>\n", readProcessRSS(os.Getpid())))
+	} else if model.Provider == "antigravity-api" {
+		sb.WriteString("🟢 <b>Режим:</b> Нативный мост Antigravity (<code>agentapi</code>)\n")
+		if convID != "" {
+			sb.WriteString(fmt.Sprintf("• <b>Активная сессия:</b> <code>%s</code>\n", html.EscapeString(convID)))
+		} else {
+			sb.WriteString("• <b>Активная сессия:</b> <i>будет создана при первом сообщении (или выберите через /sessions)</i>\n")
+		}
+		sb.WriteString(fmt.Sprintf("• <b>Память демона (RSS):</b> <code>%s</code> (Uptime: <code>%s</code>)\n",
+			readProcessRSS(os.Getpid()), uptime))
+	} else if running && pid > 0 {
+		rss := readProcessRSS(pid)
+		sb.WriteString("🟢 <b>Статус CLI-агента:</b> Запущен\n")
+		sb.WriteString(fmt.Sprintf("• <b>PID:</b> <code>%d</code> (Uptime: <code>%s</code>)\n", pid, uptime))
+		sb.WriteString(fmt.Sprintf("• <b>Память (RSS):</b> <code>%s</code>\n", rss))
+	} else {
+		sb.WriteString("🔴 <b>Статус агента:</b> Остановлен\n")
+	}
+
+	sb.WriteString(fmt.Sprintf("• <b>Модель:</b> <code>%s</code> (%s)\n", html.EscapeString(model.ID), html.EscapeString(model.Name)))
+	sb.WriteString(fmt.Sprintf("• <b>Рабочая папка:</b> <code>%s</code>\n\n", html.EscapeString(m.workDir)))
+
+	gitOut, err := runGitCommand(m.workDir, "status", "--short", "--branch")
+	if err != nil {
+		sb.WriteString(fmt.Sprintf("<b>Git статус:</b> <i>%s</i>", html.EscapeString(err.Error())))
+	} else {
+		if strings.TrimSpace(gitOut) == "" {
+			gitOut = "Чисто (нет изменений)"
+		}
+		sb.WriteString(fmt.Sprintf("<b>Git статус:</b>\n<pre>%s</pre>", html.EscapeString(gitOut)))
+	}
+
+	return sb.String()
+}
+
+func readProcessRSS(pid int) string {
+	if runtime.GOOS == "linux" {
+		data, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+		if err == nil {
+			scanner := bufio.NewScanner(bytes.NewReader(data))
+			for scanner.Scan() {
+				line := scanner.Text()
+				if strings.HasPrefix(line, "VmRSS:") {
+					return strings.TrimSpace(strings.TrimPrefix(line, "VmRSS:"))
+				}
+			}
+		}
+	}
+
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return fmt.Sprintf("%.1f MB (Alloc)", float64(m.Alloc)/(1024*1024))
+}
+
+func runGitCommand(dir string, args ...string) (string, error) {
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return string(out), fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	}
+	return string(out), nil
+}
+
+func sendPreformatted(bot *tgbotapi.BotAPI, chatID int64, text string) {
+	if chatID == 0 {
+		return
+	}
+	const maxChunk = 3800
+	runes := []rune(text)
+	for len(runes) > 0 {
+		n := len(runes)
+		if n > maxChunk {
+			n = maxChunk
+		}
+		chunk := string(runes[:n])
+		runes = runes[n:]
+
+		msg := tgbotapi.NewMessage(chatID, "<pre>"+html.EscapeString(chunk)+"</pre>")
+		msg.ParseMode = tgbotapi.ModeHTML
+		if _, err := bot.Send(msg); err != nil {
+			log.Printf("Ошибка отправки сообщения в Telegram: %v", err)
+		}
+	}
+}
+
+func sendHTML(bot *tgbotapi.BotAPI, chatID int64, htmlText string) {
+	if chatID == 0 {
+		return
+	}
+	const maxChunk = 3800
+	runes := []rune(htmlText)
+	if len(runes) > maxChunk {
+		sendPreformatted(bot, chatID, htmlText)
+		return
+	}
+	msg := tgbotapi.NewMessage(chatID, htmlText)
+	msg.ParseMode = tgbotapi.ModeHTML
+	if _, err := bot.Send(msg); err != nil {
+		log.Printf("Ошибка отправки HTML сообщения: %v", err)
+	}
+}
+
+func parseAllowedChatID() int64 {
+	raw := strings.TrimSpace(os.Getenv("ALLOWED_CHAT_ID"))
+	if raw == "" {
+		return 0
+	}
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		log.Fatalf("Ошибка чтения ALLOWED_CHAT_ID: %v", err)
+	}
+	return id
+}
+
+// resolveModelAlias нормализует пользовательский ввод и сопоставляет популярные псевдонимы с ID модели.
+func resolveModelAlias(input string) string {
+	raw := strings.ToLower(strings.TrimSpace(input))
+	raw = strings.TrimPrefix(raw, "/models")
+	raw = strings.TrimPrefix(raw, "/model")
+	raw = strings.TrimSpace(raw)
+	raw = strings.TrimPrefix(raw, "gemini-")
+	raw = strings.TrimPrefix(raw, "gemini ")
+	raw = strings.ReplaceAll(raw, " ", "-")
+
+	switch raw {
+	case "flash", "fast", "3.8", "3.8-flash", "3.6", "3.6-flash", "flash-medium", "flash-madium", "gemini-flash":
+		return "flash"
+	case "pro", "pro-exp", "exp", "2.5-pro", "pro-api", "argon", "gemini-4":
+		return "pro"
+	case "claude", "sonnet", "claude-sonnet", "sonnet-5.5", "claude-3.5":
+		return "claude"
+	case "flash-lite", "lite", "flashlite", "gemini-flash-lite":
+		return "flash-lite"
+	case "ide", "ide-pro", "agentapi", "antigravity":
+		return "ide-pro"
+	case "cli-flash", "cliflash", "agy-flash":
+		return "cli-flash"
+	case "cli-pro", "clipro", "agy-pro":
+		return "cli-pro"
+	case "gemini", "gemini-pro", "geminicli", "":
+		return "gemini-pro"
+	case "qwen", "local", "ollama", "local-qwen", "qwen2.5":
+		return "local-qwen"
+	default:
+		return raw
+	}
+}
+
+func buildModelKeyboard(models map[string]ModelConfig, currentID string) tgbotapi.InlineKeyboardMarkup {
+	var rows [][]tgbotapi.InlineKeyboardButton
+
+	// 1. Автономные agy CLI модели (без GUI)
+	var agyButtons []tgbotapi.InlineKeyboardButton
+	for _, id := range []string{"flash", "pro", "claude", "flash-lite"} {
+		if _, ok := models[id]; ok {
+			label := id
+			switch id {
+			case "flash":
+				label = "⚡ Flash 3.8"
+			case "pro":
+				label = "🧠 Argon Pro"
+			case "claude":
+				label = "🎭 Claude 3.5"
+			case "flash-lite":
+				label = "🪶 Flash Lite"
+			}
+			if id == currentID {
+				label = "✅ " + label
+			}
+			agyButtons = append(agyButtons, tgbotapi.NewInlineKeyboardButtonData(label, "model:"+id))
+		}
+	}
+	for i := 0; i < len(agyButtons); i += 2 {
+		end := i + 2
+		if end > len(agyButtons) {
+			end = len(agyButtons)
+		}
+		rows = append(rows, agyButtons[i:end])
+	}
+
+	// 2. Дополнительные мосты и офлайн
+	var extraRow []tgbotapi.InlineKeyboardButton
+	for _, id := range []string{"ide-pro", "local-qwen"} {
+		if _, ok := models[id]; ok {
+			label := id
+			switch id {
+			case "ide-pro":
+				label = "🖥 Antigravity IDE"
+			case "local-qwen":
+				label = "🦙 Ollama Qwen"
+			}
+			if id == currentID {
+				label = "✅ " + label
+			}
+			extraRow = append(extraRow, tgbotapi.NewInlineKeyboardButtonData(label, "model:"+id))
+		}
+	}
+	if len(extraRow) > 0 {
+		rows = append(rows, extraRow)
+	}
+
+	return tgbotapi.NewInlineKeyboardMarkup(rows...)
+}
+
+func renderModelMenu(models map[string]ModelConfig, currentID string) (string, tgbotapi.InlineKeyboardMarkup) {
+	curr, ok := models[currentID]
+	currName := currentID
+	if ok {
+		currName = curr.Name
+	}
+
+	var sb strings.Builder
+	sb.WriteString("🎛 <b>Управление моделями AI-агента</b>\n\n")
+	sb.WriteString(fmt.Sprintf("• Текущая активная модель: <b>%s</b> (<code>%s</code>)\n\n",
+		html.EscapeString(currName), html.EscapeString(currentID)))
+
+	sb.WriteString("<b>🚀 Автономный режим agy CLI (без запуска Antigravity GUI):</b>\n")
+	sb.WriteString("• <code>/model flash</code> — ⚡ <b>Gemini 3.8 Flash (Medium)</b> (быстрый, основной)\n")
+	sb.WriteString("• <code>/model pro</code> — 🧠 <b>Gemini 4 Argon / Pro</b> (глубокий анализ, архитектура)\n")
+	sb.WriteString("• <code>/model claude</code> — 🎭 <b>Claude Sonnet 5.5</b> (качество кода)\n")
+	sb.WriteString("• <code>/model flash-lite</code> — 🪶 <b>Flash Lite</b> (экономный расход)\n\n")
+
+	sb.WriteString("<b>💻 Альтернативные режимы:</b>\n")
+	sb.WriteString("• <code>/model ide-pro</code> — <i>мост к открытому Antigravity IDE</i>\n")
+	sb.WriteString("• <code>/model local-qwen</code> — <i>Ollama Qwen 2.5 Coder (офлайн)</i>\n\n")
+
+	sb.WriteString("<i>💡 Выберите модель кнопкой ниже или введите команду <code>/model &lt;имя&gt;</code>:</i>")
+
+	kb := buildModelKeyboard(models, currentID)
+	return sb.String(), kb
+}
+
+func loadDotEnv(path string) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	lines := strings.Split(string(data), "\n")
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		parts := strings.SplitN(line, "=", 2)
+		if len(parts) == 2 {
+			k := strings.TrimSpace(parts[0])
+			v := strings.Trim(strings.TrimSpace(parts[1]), `"'`)
+			if os.Getenv(k) == "" {
+				_ = os.Setenv(k, v)
+			}
+		}
+	}
+}
+
+func main() {
+	loadDotEnv(".env")
+	botToken := strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN"))
+	workDir := strings.TrimSpace(os.Getenv("AGENT_WORKSPACE"))
+	cliBinOverride := strings.TrimSpace(os.Getenv("AGENT_CLI_BIN"))
+
+	if botToken == "" || workDir == "" {
+		log.Fatal("Задайте переменные окружения TELEGRAM_BOT_TOKEN и AGENT_WORKSPACE")
+	}
+
+	var allowedChatID atomic.Int64
+	allowedChatID.Store(parseAllowedChatID())
+
+	if info, err := os.Stat(workDir); err != nil || !info.IsDir() {
+		log.Fatalf("Директория AGENT_WORKSPACE (%s) не существует или недоступна: %v", workDir, err)
+	}
+
+	bot, err := tgbotapi.NewBotAPI(botToken)
+	if err != nil {
+		log.Fatalf("Ошибка инициализации Telegram Bot API: %v", err)
+	}
+	if allowedChatID.Load() == 0 {
+		log.Printf("Telegram-контроллер запущен как @%s (Workspace: %s). Ожидание первого сообщения в боте для автоматической привязки владельца...",
+			bot.Self.UserName, workDir)
+	} else {
+		log.Printf("Telegram-контроллер авторизован как @%s (Allowed ID: %d, Workspace: %s)",
+			bot.Self.UserName, allowedChatID.Load(), workDir)
+	}
+
+	models := defaultModels(cliBinOverride)
+
+	manager := NewAgentManager(
+		workDir,
+		models,
+		func(output string) {
+			sendPreformatted(bot, allowedChatID.Load(), output)
+		},
+		func(htmlText string) {
+			sendHTML(bot, allowedChatID.Load(), htmlText)
+		},
+		func(exitErr error) {
+			if exitErr != nil {
+				sendHTML(bot, allowedChatID.Load(), fmt.Sprintf("⚠️ <b>Процесс агента завершился с ошибкой:</b>\n<code>%s</code>", html.EscapeString(exitErr.Error())))
+			} else {
+				sendHTML(bot, allowedChatID.Load(), "ℹ️ <b>Процесс агента завершил работу (EOF).</b>")
+			}
+		},
+	)
+
+	if os.Getenv("AUTO_START") != "false" {
+		if err := manager.Start(); err != nil {
+			log.Printf("Предупреждение при автозапуске агента: %v", err)
+		}
+	}
+
+	if initConv := strings.TrimSpace(os.Getenv("ATTACH_CONVERSATION_ID")); initConv != "" {
+		_ = manager.AttachConversation(initConv, true)
+		log.Printf("Автоматически подключена сессия Antigravity: %s", initConv)
+	}
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		sig := <-sigCh
+		log.Printf("Получен системный сигнал %v, останавливаем агента...", sig)
+		_ = manager.Stop()
+		os.Exit(0)
+	}()
+
+	u := tgbotapi.NewUpdate(0)
+	u.Timeout = 60
+	updates := bot.GetUpdatesChan(u)
+
+	for update := range updates {
+		// Обработка кликов по инлайн-кнопкам клавиатуры (выбор модели в 1 клик)
+		if update.CallbackQuery != nil {
+			cq := update.CallbackQuery
+			fromID := cq.From.ID
+			currentAllowed := allowedChatID.Load()
+			if currentAllowed == 0 && fromID != 0 {
+				if allowedChatID.CompareAndSwap(0, fromID) {
+					currentAllowed = fromID
+					log.Printf("Автоматически привязан владелец бота через callback ALLOWED_CHAT_ID=%d", fromID)
+				}
+			}
+
+			if fromID != currentAllowed {
+				cb := tgbotapi.NewCallback(cq.ID, "⛔ Доступ запрещен")
+				_, _ = bot.Request(cb)
+				continue
+			}
+
+			if strings.HasPrefix(cq.Data, "model:") {
+				targetID := strings.TrimPrefix(cq.Data, "model:")
+				targetID = resolveModelAlias(targetID)
+
+				manager.mu.Lock()
+				currID := manager.currentModel.ID
+				manager.mu.Unlock()
+
+				if targetID == currID {
+					cb := tgbotapi.NewCallback(cq.ID, "Модель уже активна")
+					_, _ = bot.Request(cb)
+					continue
+				}
+
+				info, err := manager.SwitchModel(targetID)
+				if err != nil {
+					cb := tgbotapi.NewCallback(cq.ID, "❌ Ошибка: "+err.Error())
+					_, _ = bot.Request(cb)
+				} else {
+					cb := tgbotapi.NewCallback(cq.ID, "✅ Модель: "+info.ID)
+					_, _ = bot.Request(cb)
+
+					if cq.Message != nil {
+						menuText, kb := renderModelMenu(models, info.ID)
+						edit := tgbotapi.NewEditMessageTextAndMarkup(cq.Message.Chat.ID, cq.Message.MessageID, menuText, kb)
+						edit.ParseMode = tgbotapi.ModeHTML
+						_, _ = bot.Send(edit)
+					}
+				}
+			}
+			continue
+		}
+
+		if update.Message == nil {
+			continue
+		}
+
+		fromID := int64(0)
+		if update.Message.From != nil {
+			fromID = update.Message.From.ID
+		}
+		chatID := update.Message.Chat.ID
+
+		// Если ALLOWED_CHAT_ID не был задан заранее, автоматически привязываем первого написавшего пользователя
+		currentAllowed := allowedChatID.Load()
+		if currentAllowed == 0 && fromID != 0 {
+			if allowedChatID.CompareAndSwap(0, fromID) {
+				currentAllowed = fromID
+				log.Printf("Автоматически привязан владелец бота ALLOWED_CHAT_ID=%d", fromID)
+				sendHTML(bot, chatID, fmt.Sprintf("🔐 <b>Доступ привязан к вашему аккаунту!</b>\nВаш Telegram ID: <code>%d</code>", fromID))
+			}
+		}
+
+		if fromID != currentAllowed && chatID != currentAllowed {
+			log.Printf("Отклонен запрос от неавторизованного пользователя: from=%d chat=%d", fromID, chatID)
+			continue
+		}
+
+		text := strings.TrimSpace(update.Message.Text)
+		if text == "" {
+			continue
+		}
+
+		switch {
+		case text == "/help":
+			helpMsg := "<b>🤖 Команды Telegram-контроллера AI-агента:</b>\n\n" +
+				"• <code>/prompt &lt;текст&gt;</code> или обычный текст — отправить промпт (<b>автозапуск</b>, если агент выключен)\n" +
+				"• <code>/new</code> — начать новый диалог с чистого листа\n" +
+				"• <code>/model</code> или <code>/models</code> — интерактивное меню с кнопками для выбора модели\n" +
+				"• <code>/model &lt;id&gt;</code> — переключить модель по имени/алиасу (например, <code>/model flash</code>)\n" +
+				"• <code>/sessions</code> — список последних диалогов Antigravity на ПК\n" +
+				"• <code>/attach [id|latest]</code> — подключиться к сессии (без аргументов — к последней активной в IDE)\n" +
+				"• <code>/status</code> — статус процесса, активной сессии, RAM и <code>git status</code>\n" +
+				"• <code>/diff</code> — показать текущие изменения <code>git diff</code>\n" +
+				"• <code>/start</code> — запустить/проверить сессию агента\n" +
+				"• <code>/stop</code> или <code>/kill</code> — остановить агента (любой новый промпт запустит его снова)\n" +
+				"• <code>/reset</code> — сбросить контекст (начать новый диалог)\n" +
+				"• <code>/rollback</code> — экстренный откат (<code>git restore . &amp;&amp; git clean -fd</code>)"
+			sendHTML(bot, chatID, helpMsg)
+
+		case text == "/sessions":
+			convs := manager.ListRecentConversations(5)
+			if len(convs) == 0 {
+				sendHTML(bot, chatID, "ℹ️ Активных сессий Antigravity не найдено.")
+			} else {
+				sendHTML(bot, chatID, "<b>🗂 Последние сессии Antigravity на ПК:</b>\n\n• "+strings.Join(convs, "\n• ")+
+					"\n\n<i>💡 Подключиться к последней: <code>/attach latest</code></i>")
+			}
+
+		case text == "/new":
+			_ = manager.Stop()
+			manager.mu.Lock()
+			manager.conversationID = ""
+			manager.lastStepIndex = -1
+			manager.lastFileOffset = 0
+			manager.mu.Unlock()
+			sendHTML(bot, chatID, fmt.Sprintf("🆕 <b>Сессия сброшена.</b> Следующий промпт создаст новый диалог с моделью: <b>%s</b>.",
+				html.EscapeString(manager.CurrentModelName())))
+
+		case strings.HasPrefix(text, "/attach"):
+			parts := strings.Fields(text)
+			targetConv := ""
+			if len(parts) >= 2 {
+				targetConv = parts[1]
+			}
+			if targetConv == "" || targetConv == "latest" {
+				targetConv = manager.GetLatestConversation()
+				if targetConv == "" {
+					sendHTML(bot, chatID, "ℹ️ Активных сессий Antigravity не найдено.")
+					continue
+				}
+			}
+			_ = manager.AttachConversation(targetConv, true)
+			sendHTML(bot, chatID, fmt.Sprintf("🔗 <b>Подключено к сессии Antigravity:</b>\n<code>%s</code>\nВсе ваши сообщения теперь направляются в этот диалог.",
+				html.EscapeString(targetConv)))
+
+		case text == "/model" || text == "/models":
+			manager.mu.Lock()
+			currID := manager.currentModel.ID
+			manager.mu.Unlock()
+
+			menuText, kb := renderModelMenu(models, currID)
+			msg := tgbotapi.NewMessage(chatID, menuText)
+			msg.ParseMode = tgbotapi.ModeHTML
+			msg.ReplyMarkup = kb
+			_, _ = bot.Send(msg)
+
+		case strings.HasPrefix(text, "/model ") || strings.HasPrefix(text, "/models "):
+			parts := strings.Fields(text)
+			rawTarget := strings.Join(parts[1:], " ")
+			targetID := resolveModelAlias(rawTarget)
+
+			info, err := manager.SwitchModel(targetID)
+			if err != nil {
+				sendHTML(bot, chatID, fmt.Sprintf("❌ <b>Неизвестная модель:</b> <code>%s</code>\n\nИспользуйте <code>/model</code> для выбора из интерактивного списка.",
+					html.EscapeString(rawTarget)))
+			} else {
+				extraNotice := ""
+				if info.Provider == "antigravity-api" {
+					extraNotice = "\n<i>Следующее сообщение начнет новую сессию в Antigravity.</i>"
+				}
+				sendHTML(bot, chatID, fmt.Sprintf("✅ Модель переключена на: <b>%s</b> (<code>%s</code>)%s",
+					html.EscapeString(info.Name), html.EscapeString(info.ID), extraNotice))
+			}
+
+		case text == "/status":
+			sendHTML(bot, chatID, manager.StatusInfo())
+
+		case text == "/diff":
+			diffOut, err := runGitCommand(workDir, "diff")
+			if err != nil {
+				sendHTML(bot, chatID, "❌ <b>Ошибка git diff:</b> "+html.EscapeString(err.Error()))
+				continue
+			}
+			if strings.TrimSpace(diffOut) == "" {
+				diffStaged, _ := runGitCommand(workDir, "diff", "--staged")
+				if strings.TrimSpace(diffStaged) == "" {
+					sendHTML(bot, chatID, "ℹ️ Изменений в репозитории нет (<code>git diff</code> пуст).")
+				} else {
+					sendPreformatted(bot, chatID, diffStaged)
+				}
+			} else {
+				sendPreformatted(bot, chatID, diffOut)
+			}
+
+		case text == "/stop" || text == "/kill":
+			_ = manager.Stop()
+			sendHTML(bot, chatID, "🛑 <b>Агент остановлен / слежение отключено.</b>\n<i>Любое следующее сообщение автоматически запустит агента заново.</i>")
+
+		case text == "/start":
+			if err := manager.Start(); err != nil {
+				sendHTML(bot, chatID, "ℹ️ "+html.EscapeString(err.Error()))
+			} else {
+				sendHTML(bot, chatID, fmt.Sprintf("🚀 Контроллер готов! Активная модель: <b>%s</b>\nОтправьте любой текст для промпта или <code>/help</code> для списка команд.",
+					html.EscapeString(manager.currentModel.Name)))
+			}
+
+		case text == "/reset":
+			if err := manager.Reset(); err != nil {
+				sendHTML(bot, chatID, "❌ <b>Ошибка сброса:</b> "+html.EscapeString(err.Error()))
+			} else {
+				sendHTML(bot, chatID, fmt.Sprintf("🔄 Контекст сброшен. Следующее сообщение создаст новый диалог с моделью: <b>%s</b>",
+					html.EscapeString(manager.currentModel.Name)))
+			}
+
+		case text == "/rollback":
+			_, err1 := runGitCommand(workDir, "restore", ".")
+			_, err2 := runGitCommand(workDir, "clean", "-fd")
+			if err1 != nil || err2 != nil {
+				sendHTML(bot, chatID, fmt.Sprintf("⚠️ Выполнено с предупреждениями:\nrestore: %v\nclean: %v", err1, err2))
+			} else {
+				sendHTML(bot, chatID, "↩️ Рабочая директория очищена (<code>git restore . &amp;&amp; git clean -fd</code>).")
+			}
+
+		case strings.HasPrefix(text, "/prompt"):
+			promptText := strings.TrimSpace(strings.TrimPrefix(text, "/prompt"))
+			if promptText == "" {
+				sendHTML(bot, chatID, "ℹ️ Укажите текст промпта: <code>/prompt &lt;текст&gt;</code>")
+				continue
+			}
+
+			manager.mu.Lock()
+			activeConv := manager.conversationID
+			activeModel := manager.currentModel.Name
+			isAgy := manager.currentModel.Provider == "agy"
+			manager.mu.Unlock()
+
+			if isAgy {
+				if activeConv != "" {
+					sendHTML(bot, chatID, fmt.Sprintf("📨 <i>Промпт отправлен agy CLI...</i> (контекст: <code>%s</code>)", html.EscapeString(activeConv)))
+				} else {
+					sendHTML(bot, chatID, fmt.Sprintf("📨 <i>Запуск agy CLI (новая сессия, модель: <b>%s</b>)...</i>", html.EscapeString(activeModel)))
+				}
+			} else if activeConv != "" {
+				sendHTML(bot, chatID, fmt.Sprintf("📨 <i>Промпт отправлен агенту...</i> (сессия: <code>%s</code>)", html.EscapeString(activeConv)))
+			} else {
+				sendHTML(bot, chatID, fmt.Sprintf("📨 <i>Создаю новую сессию Antigravity (модель: <b>%s</b>)...</i>", html.EscapeString(activeModel)))
+			}
+
+			go func(pText string) {
+				if err := manager.SendPrompt(pText); err != nil {
+					sendHTML(bot, chatID, "❌ <b>Ошибка отправки:</b> "+html.EscapeString(err.Error()))
+				}
+			}(promptText)
+
+		default:
+			manager.mu.Lock()
+			activeConv := manager.conversationID
+			activeModel := manager.currentModel.Name
+			isAgy := manager.currentModel.Provider == "agy"
+			manager.mu.Unlock()
+
+			if isAgy {
+				if activeConv != "" {
+					sendHTML(bot, chatID, fmt.Sprintf("📨 <i>Промпт отправлен agy CLI...</i> (контекст: <code>%s</code>)", html.EscapeString(activeConv)))
+				} else {
+					sendHTML(bot, chatID, fmt.Sprintf("📨 <i>Запуск agy CLI (новая сессия, модель: <b>%s</b>)...</i>", html.EscapeString(activeModel)))
+				}
+			} else if activeConv != "" {
+				sendHTML(bot, chatID, fmt.Sprintf("📨 <i>Промпт отправлен агенту...</i> (сессия: <code>%s</code>)", html.EscapeString(activeConv)))
+			} else {
+				sendHTML(bot, chatID, fmt.Sprintf("📨 <i>Создаю новую сессию Antigravity (модель: <b>%s</b>)...</i>", html.EscapeString(activeModel)))
+			}
+
+			go func(pText string) {
+				if err := manager.SendPrompt(pText); err != nil {
+					sendHTML(bot, chatID, "❌ <b>Ошибка отправки:</b> "+html.EscapeString(err.Error()))
+				}
+			}(text)
+		}
+	}
+}
