@@ -243,3 +243,180 @@ echo '{"event":"result","result":{"conversation_id":"mock-conv-123","status":"SU
 	}
 }
 
+func TestFormatToolAction(t *testing.T) {
+	cases := []struct {
+		tool   string
+		params map[string]any
+		expect string
+	}{
+		{
+			tool:   "run_command",
+			params: map[string]any{"CommandLine": "go test -v ./..."},
+			expect: "Команда: go test -v ./...",
+		},
+		{
+			tool:   "read_file",
+			params: map[string]any{"Path": "/home/user/code/main.go"},
+			expect: "Чтение: main.go",
+		},
+		{
+			tool:   "edit_file",
+			params: map[string]any{"Path": "/var/tmp/app.py"},
+			expect: "Правка: app.py",
+		},
+		{
+			tool:   "write_file",
+			params: map[string]any{"Path": "config.yaml"},
+			expect: "Запись: config.yaml",
+		},
+		{
+			tool:   "search_web",
+			params: map[string]any{"query": "golang telegram bot"},
+			expect: "Поиск: golang telegram bot",
+		},
+		{
+			tool:   "invoke_subagent",
+			params: map[string]any{"Role": "Frontend Architect"},
+			expect: "Субагент: Frontend Architect",
+		},
+		{
+			tool:   "custom_tool",
+			params: map[string]any{"toolSummary": "Спец действие"},
+			expect: "Спец действие",
+		},
+		{
+			tool:   "custom_tool",
+			params: nil,
+			expect: "custom_tool",
+		},
+	}
+
+	for _, c := range cases {
+		got := formatToolAction(c.tool, c.params)
+		if got != c.expect {
+			t.Errorf("formatToolAction(%q, %v) = %q, expected %q", c.tool, c.params, got, c.expect)
+		}
+	}
+}
+
+func TestLiveStatusTracker(t *testing.T) {
+	tracker := &LiveStatusTracker{
+		modelName: "⚡ Flash 3.8",
+		startedAt: time.Now().Add(-15 * time.Second),
+		stopCh:    make(chan struct{}),
+		doneCh:    make(chan struct{}),
+	}
+	close(tracker.doneCh) // for standalone test without telegram API
+
+	// Initial format
+	initial := tracker.formatText()
+	if !strings.Contains(initial, "Агент работает") || !strings.Contains(initial, "Flash 3.8") {
+		t.Fatalf("unexpected initial status: %s", initial)
+	}
+	if !strings.Contains(initial, "Инициализация задачи...") {
+		t.Fatalf("expected initial task state, got: %s", initial)
+	}
+
+	// Record steps
+	tracker.RecordStep(StepUpdate{StepIndex: 1, ToolName: "read_file", Action: "Чтение: main.go"})
+	text1 := tracker.formatText()
+	if !strings.Contains(text1, "Шагов: <b>1</b>") || !strings.Contains(text1, "Чтение: main.go") {
+		t.Fatalf("step 1 not reflected: %s", text1)
+	}
+
+	tracker.RecordStep(StepUpdate{StepIndex: 2, ToolName: "edit_file", Action: "Правка: main.go"})
+	tracker.RecordStep(StepUpdate{StepIndex: 3, ToolName: "run_command", Action: "Команда: go test ./..."})
+	text3 := tracker.formatText()
+	if !strings.Contains(text3, "Шагов: <b>3</b>") {
+		t.Fatalf("step 3 count mismatch: %s", text3)
+	}
+	if !strings.Contains(text3, "Команда: go test ./...") {
+		t.Fatalf("current action mismatch: %s", text3)
+	}
+	if !strings.Contains(text3, "Недавние действия:") || !strings.Contains(text3, "Чтение: main.go") {
+		t.Fatalf("recent actions missing: %s", text3)
+	}
+
+	// Tracker finish
+	tracker.Finish(nil)
+	if !tracker.isFinished {
+		t.Fatal("expected tracker.isFinished to be true")
+	}
+}
+
+func TestStepUpdateSuppressesSpam(t *testing.T) {
+	tmpDir := t.TempDir()
+	mockScript := filepath.Join(tmpDir, "mock_agy.sh")
+	scriptContent := `#!/bin/sh
+echo '{"event":"init","conversation_id":"compact-conv-1"}'
+echo '{"event":"step_update","step_update":{"step_index":1,"step_type":"tool","state":"ACTIVE","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"echo 1"}}}}'
+echo '{"event":"step_update","step_update":{"step_index":2,"step_type":"tool","state":"ACTIVE","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"echo 2"}}}}'
+echo '{"event":"result","result":{"conversation_id":"compact-conv-1","status":"SUCCESS","response":"Done compact"}}'
+`
+	if err := os.WriteFile(mockScript, []byte(scriptContent), 0755); err != nil {
+		t.Fatalf("failed to write mock script: %v", err)
+	}
+
+	var htmlMessages []string
+	var stepUpdates []StepUpdate
+	var mu sync.Mutex
+
+	models := map[string]ModelConfig{
+		"mock-compact": {
+			ID:        "mock-compact",
+			Name:      "Mock Compact",
+			Provider:  "agy",
+			Command:   mockScript,
+			Args:      []string{},
+			IsDefault: true,
+		},
+	}
+
+	mgr := NewAgentManager(
+		tmpDir,
+		models,
+		nil,
+		func(html string) {
+			mu.Lock()
+			htmlMessages = append(htmlMessages, html)
+			mu.Unlock()
+		},
+		nil,
+	)
+
+	mgr.SetStepUpdateHandler(func(su StepUpdate) {
+		mu.Lock()
+		stepUpdates = append(stepUpdates, su)
+		mu.Unlock()
+	})
+
+	if err := mgr.SendPrompt("test compact"); err != nil {
+		t.Fatalf("SendPrompt failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	// In compact mode, tool updates go to stepUpdates, NOT htmlMessages!
+	if len(stepUpdates) != 2 {
+		t.Fatalf("expected 2 step updates, got %d", len(stepUpdates))
+	}
+	if stepUpdates[0].Action != "Команда: echo 1" {
+		t.Fatalf("unexpected step 1 action: %q", stepUpdates[0].Action)
+	}
+
+	// htmlMessages should only contain the final response! No tool messages, no init messages.
+	for _, msg := range htmlMessages {
+		if strings.Contains(msg, "Сессия agy CLI создана") {
+			t.Fatalf("init message leaked into htmlMessages: %s", msg)
+		}
+		if strings.Contains(msg, "Команда: echo") {
+			t.Fatalf("tool message leaked into htmlMessages: %s", msg)
+		}
+	}
+	if len(htmlMessages) != 1 || !strings.Contains(htmlMessages[0], "Done compact") {
+		t.Fatalf("expected only final response in htmlMessages, got: %v", htmlMessages)
+	}
+}
+
+

@@ -151,6 +151,276 @@ type transcriptEntry struct {
 	} `json:"tool_calls"`
 }
 
+type StepUpdate struct {
+	StepIndex int
+	ToolName  string
+	Action    string
+	State     string
+}
+
+// formatToolAction форматирует вызов инструмента в короткую информативную строку для карточки статуса
+func formatToolAction(toolName string, params map[string]any) string {
+	if params == nil {
+		return toolName
+	}
+	if s, ok := params["toolSummary"].(string); ok && strings.TrimSpace(s) != "" {
+		return strings.TrimSpace(s)
+	}
+	if a, ok := params["toolAction"].(string); ok && strings.TrimSpace(a) != "" {
+		return strings.TrimSpace(a)
+	}
+
+	switch toolName {
+	case "run_command":
+		if cmd, ok := params["CommandLine"].(string); ok && cmd != "" {
+			cmd = strings.TrimSpace(cmd)
+			if len(cmd) > 60 {
+				cmd = cmd[:57] + "..."
+			}
+			return fmt.Sprintf("Команда: %s", cmd)
+		}
+	case "read_file":
+		if p, ok := params["Path"].(string); ok && p != "" {
+			return fmt.Sprintf("Чтение: %s", filepath.Base(p))
+		}
+	case "edit_file":
+		if p, ok := params["Path"].(string); ok && p != "" {
+			return fmt.Sprintf("Правка: %s", filepath.Base(p))
+		}
+	case "write_file":
+		if p, ok := params["Path"].(string); ok && p != "" {
+			return fmt.Sprintf("Запись: %s", filepath.Base(p))
+		}
+	case "search_web":
+		if q, ok := params["query"].(string); ok && q != "" {
+			q = strings.TrimSpace(q)
+			if len(q) > 45 {
+				q = q[:42] + "..."
+			}
+			return fmt.Sprintf("Поиск: %s", q)
+		}
+	case "invoke_subagent":
+		role, _ := params["Role"].(string)
+		typeName, _ := params["TypeName"].(string)
+		if role != "" {
+			return fmt.Sprintf("Субагент: %s", role)
+		}
+		if typeName != "" {
+			return fmt.Sprintf("Субагент: %s", typeName)
+		}
+	case "ask_question":
+		return "Вопрос пользователю"
+	}
+
+	if p, ok := params["TargetFile"].(string); ok && p != "" {
+		return fmt.Sprintf("Файл: %s", filepath.Base(p))
+	}
+	if p, ok := params["AbsolutePath"].(string); ok && p != "" {
+		return fmt.Sprintf("Файл: %s", filepath.Base(p))
+	}
+	if p, ok := params["Path"].(string); ok && p != "" {
+		return fmt.Sprintf("Файл: %s", filepath.Base(p))
+	}
+	return toolName
+}
+
+// LiveStatusTracker управляет единственным живым статусным сообщением в Telegram,
+// обновляя таймер [00:15], спиннер, шаги и текущее действие вместо спама отдельными сообщениями.
+type LiveStatusTracker struct {
+	bot        *tgbotapi.BotAPI
+	chatID     int64
+	messageID  int
+	modelName  string
+	startedAt  time.Time
+	stopCh     chan struct{}
+	doneCh     chan struct{}
+	mu         sync.Mutex
+	stepCount  int
+	currAction string
+	recentActs []string
+	spinIdx    int
+	lastEditAt time.Time
+	lastText   string
+	isFinished bool
+}
+
+func NewLiveStatusTracker(bot *tgbotapi.BotAPI, chatID int64, modelName string) *LiveStatusTracker {
+	t := &LiveStatusTracker{
+		bot:       bot,
+		chatID:    chatID,
+		modelName: modelName,
+		startedAt: time.Now(),
+		stopCh:    make(chan struct{}),
+		doneCh:    make(chan struct{}),
+	}
+	if bot == nil || chatID == 0 {
+		close(t.doneCh)
+		return t
+	}
+
+	initialText := fmt.Sprintf("⏳ <b>Агент начинает работу...</b> [<code>00:00</code>]\nМодель: <b>%s</b>", html.EscapeString(modelName))
+	msg := tgbotapi.NewMessage(chatID, initialText)
+	msg.ParseMode = tgbotapi.ModeHTML
+	sent, err := bot.Send(msg)
+	if err != nil {
+		log.Printf("Не удалось отправить начальный статус LiveStatusTracker: %v", err)
+		close(t.doneCh)
+		return t
+	}
+	t.messageID = sent.MessageID
+	t.lastText = initialText
+	t.lastEditAt = time.Now()
+	t.start()
+	return t
+}
+
+func (t *LiveStatusTracker) start() {
+	if t.messageID == 0 || t.bot == nil {
+		return
+	}
+	go func() {
+		defer close(t.doneCh)
+		ticker := time.NewTicker(1200 * time.Millisecond)
+		defer ticker.Stop()
+
+		typingTicker := time.NewTicker(4 * time.Second)
+		defer typingTicker.Stop()
+
+		_, _ = t.bot.Send(tgbotapi.NewChatAction(t.chatID, tgbotapi.ChatTyping))
+
+		for {
+			select {
+			case <-t.stopCh:
+				return
+			case <-typingTicker.C:
+				_, _ = t.bot.Send(tgbotapi.NewChatAction(t.chatID, tgbotapi.ChatTyping))
+			case <-ticker.C:
+				t.update(false)
+			}
+		}
+	}()
+}
+
+func (t *LiveStatusTracker) RecordStep(su StepUpdate) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.isFinished {
+		return
+	}
+	t.stepCount++
+	if t.currAction != "" && t.currAction != su.Action {
+		t.recentActs = append(t.recentActs, t.currAction)
+		if len(t.recentActs) > 3 {
+			t.recentActs = t.recentActs[len(t.recentActs)-3:]
+		}
+	}
+	t.currAction = su.Action
+}
+
+func (t *LiveStatusTracker) formatText() string {
+	elapsed := time.Since(t.startedAt)
+	mins := int(elapsed.Minutes())
+	secs := int(elapsed.Seconds()) % 60
+	timeStr := fmt.Sprintf("%02d:%02d", mins, secs)
+
+	spinners := []string{"⏳", "⚙️", "🔄", "⚡", "✨"}
+	spinner := spinners[t.spinIdx%len(spinners)]
+
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("%s <b>Агент работает</b> [<code>%s</code>] • <b>%s</b>\n",
+		spinner, timeStr, html.EscapeString(t.modelName)))
+	sb.WriteString(fmt.Sprintf("Шагов: <b>%d</b>\n\n", t.stepCount))
+
+	if t.currAction != "" {
+		sb.WriteString(fmt.Sprintf("▶️ <code>%s</code>\n", html.EscapeString(t.currAction)))
+	} else {
+		sb.WriteString("▶️ <i>Инициализация задачи...</i>\n")
+	}
+
+	if len(t.recentActs) > 0 {
+		sb.WriteString("\n<b>Недавние действия:</b>\n")
+		for _, act := range t.recentActs {
+			sb.WriteString(fmt.Sprintf("• <code>%s</code>\n", html.EscapeString(act)))
+		}
+	}
+
+	return sb.String()
+}
+
+func (t *LiveStatusTracker) update(force bool) {
+	t.mu.Lock()
+	if (t.isFinished && !force) || t.bot == nil || t.messageID == 0 {
+		t.mu.Unlock()
+		return
+	}
+	t.spinIdx++
+	text := t.formatText()
+	if text == t.lastText && !force {
+		t.mu.Unlock()
+		return
+	}
+	if !force && time.Since(t.lastEditAt) < 1000*time.Millisecond {
+		t.mu.Unlock()
+		return
+	}
+	t.lastText = text
+	t.lastEditAt = time.Now()
+	msgID := t.messageID
+	chatID := t.chatID
+	bot := t.bot
+	t.mu.Unlock()
+
+	edit := tgbotapi.NewEditMessageText(chatID, msgID, text)
+	edit.ParseMode = tgbotapi.ModeHTML
+	_, _ = bot.Send(edit)
+}
+
+func (t *LiveStatusTracker) Finish(err error) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	if t.isFinished {
+		t.mu.Unlock()
+		return
+	}
+	t.isFinished = true
+	select {
+	case <-t.stopCh:
+	default:
+		close(t.stopCh)
+	}
+	elapsed := time.Since(t.startedAt).Round(time.Second)
+	stepCnt := t.stepCount
+	modelName := t.modelName
+	msgID := t.messageID
+	chatID := t.chatID
+	bot := t.bot
+	t.mu.Unlock()
+
+	<-t.doneCh
+
+	if bot == nil || msgID == 0 {
+		return
+	}
+
+	var finalText string
+	if err != nil {
+		finalText = fmt.Sprintf("❌ <b>Ошибка выполнения</b> (время: %s • шагов: %d • <b>%s</b>)\n<code>%s</code>",
+			elapsed, stepCnt, html.EscapeString(modelName), html.EscapeString(err.Error()))
+	} else {
+		finalText = fmt.Sprintf("✅ <b>Выполнено за %s</b> (шагов: %d • <b>%s</b>)",
+			elapsed, stepCnt, html.EscapeString(modelName))
+	}
+
+	edit := tgbotapi.NewEditMessageText(chatID, msgID, finalText)
+	edit.ParseMode = tgbotapi.ModeHTML
+	_, _ = bot.Send(edit)
+}
+
 // AgentManager управляет как нативными сессиями Antigravity (через agentapi + transcript_full.jsonl),
 // так и прямыми дочерними CLI-процессами (через Stdin/Stdout pipes).
 type AgentManager struct {
@@ -163,14 +433,21 @@ type AgentManager struct {
 	lastStepIndex  int
 	lastFileOffset int64
 
-	cmd       *exec.Cmd
-	stdin     io.WriteCloser
-	mu        sync.Mutex
-	isRunning bool
-	startedAt time.Time
-	onOutput  func(text string)
-	onHTML    func(htmlText string)
-	onExit    func(err error)
+	cmd          *exec.Cmd
+	stdin        io.WriteCloser
+	mu           sync.Mutex
+	isRunning    bool
+	startedAt    time.Time
+	onOutput     func(text string)
+	onHTML       func(htmlText string)
+	onExit       func(err error)
+	onStepUpdate func(su StepUpdate)
+}
+
+func (m *AgentManager) SetStepUpdateHandler(handler func(su StepUpdate)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onStepUpdate = handler
 }
 
 func NewAgentManager(workDir string, models map[string]ModelConfig, onOutput func(string), onHTML func(string), onExit func(error)) *AgentManager {
@@ -354,8 +631,27 @@ func (m *AgentManager) formatAndSendStep(entry transcriptEntry) {
 		return
 	}
 
+	m.mu.Lock()
+	stepCb := m.onStepUpdate
+	m.mu.Unlock()
+
 	var toolsSummary []string
 	for _, tc := range entry.ToolCalls {
+		params := make(map[string]any, len(tc.Args))
+		for k, v := range tc.Args {
+			params[k] = v
+		}
+		action := formatToolAction(tc.Name, params)
+
+		if stepCb != nil {
+			stepCb(StepUpdate{
+				StepIndex: entry.StepIndex,
+				ToolName:  tc.Name,
+				Action:    action,
+				State:     "ACTIVE",
+			})
+		}
+
 		summary := strings.Trim(tc.Args["toolSummary"], `"`)
 		if summary == "" {
 			summary = strings.Trim(tc.Args["toolAction"], `"`)
@@ -364,14 +660,15 @@ func (m *AgentManager) formatAndSendStep(entry transcriptEntry) {
 			toolsSummary = append(toolsSummary, fmt.Sprintf("🔧 <i>%s</i> (<code>%s</code>)",
 				html.EscapeString(summary), html.EscapeString(tc.Name)))
 		} else {
-			toolsSummary = append(toolsSummary, fmt.Sprintf("🔧 <code>%s</code>", html.EscapeString(tc.Name)))
+			toolsSummary = append(toolsSummary, fmt.Sprintf("🔧 <code>%s</code>", html.EscapeString(action)))
 		}
 	}
 
-	content := strings.TrimSpace(entry.Content)
-	if len(toolsSummary) > 0 && m.onHTML != nil {
+	if stepCb == nil && len(toolsSummary) > 0 && m.onHTML != nil {
 		m.onHTML(strings.Join(toolsSummary, "\n"))
 	}
+
+	content := strings.TrimSpace(entry.Content)
 	if content != "" {
 		if m.onHTML != nil {
 			m.onHTML(fmt.Sprintf("🤖 <b>Ответ агента:</b>\n%s", html.EscapeString(content)))
@@ -600,7 +897,7 @@ func (m *AgentManager) runAgyPrompt(prompt string) error {
 					m.mu.Lock()
 					if m.conversationID == "" {
 						m.conversationID = ev.ConversationID
-						if m.onHTML != nil {
+						if m.onStepUpdate == nil && m.onHTML != nil {
 							m.onHTML(fmt.Sprintf("🆕 <b>Сессия agy CLI создана:</b> <code>%s</code>", html.EscapeString(ev.ConversationID)))
 						}
 					}
@@ -610,18 +907,25 @@ func (m *AgentManager) runAgyPrompt(prompt string) error {
 				if ev.StepUpdate != nil {
 					su := ev.StepUpdate
 					if su.StepType == "tool" && su.State == "ACTIVE" {
-						desc := su.ToolName
+						var params map[string]any
 						if su.ToolInfo != nil && su.ToolInfo.Parameters != nil {
-							if cmdVal, ok := su.ToolInfo.Parameters["CommandLine"].(string); ok && cmdVal != "" {
-								desc = fmt.Sprintf("Команда: <code>%s</code>", html.EscapeString(cmdVal))
-							} else if fileVal, ok := su.ToolInfo.Parameters["TargetFile"].(string); ok && fileVal != "" {
-								desc = fmt.Sprintf("Файл: <code>%s</code>", html.EscapeString(filepath.Base(fileVal)))
-							} else if pathVal, ok := su.ToolInfo.Parameters["AbsolutePath"].(string); ok && pathVal != "" {
-								desc = fmt.Sprintf("Просмотр: <code>%s</code>", html.EscapeString(filepath.Base(pathVal)))
-							}
+							params = su.ToolInfo.Parameters
 						}
-						toolMsg := fmt.Sprintf("🔧 <b>%s</b> (<code>%s</code>)", desc, html.EscapeString(su.ToolName))
-						if m.onHTML != nil {
+						action := formatToolAction(su.ToolName, params)
+
+						m.mu.Lock()
+						stepCb := m.onStepUpdate
+						m.mu.Unlock()
+
+						if stepCb != nil {
+							stepCb(StepUpdate{
+								StepIndex: su.StepIndex,
+								ToolName:  su.ToolName,
+								Action:    action,
+								State:     su.State,
+							})
+						} else if m.onHTML != nil {
+							toolMsg := fmt.Sprintf("🔧 <b>%s</b> (<code>%s</code>)", html.EscapeString(action), html.EscapeString(su.ToolName))
 							m.onHTML(toolMsg)
 						}
 					}
@@ -1202,6 +1506,11 @@ func main() {
 	var allowedChatID atomic.Int64
 	allowedChatID.Store(parseAllowedChatID())
 
+	var isVerbose atomic.Bool
+	if strings.ToLower(os.Getenv("VERBOSE_STREAM")) == "true" || os.Getenv("VERBOSE_STREAM") == "1" {
+		isVerbose.Store(true)
+	}
+
 	if info, err := os.Stat(workDir); err != nil || !info.IsDir() {
 		log.Fatalf("Директория AGENT_WORKSPACE (%s) не существует или недоступна: %v", workDir, err)
 	}
@@ -1344,10 +1653,56 @@ func main() {
 			continue
 		}
 
+		executePrompt := func(promptText string) {
+			manager.mu.Lock()
+			activeConv := manager.conversationID
+			activeModel := manager.currentModel.Name
+			isAgy := manager.currentModel.Provider == "agy"
+			manager.mu.Unlock()
+
+			if isVerbose.Load() {
+				if isAgy {
+					if activeConv != "" {
+						sendHTML(bot, chatID, fmt.Sprintf("📨 <i>Промпт отправлен agy CLI...</i> (контекст: <code>%s</code>)", html.EscapeString(activeConv)))
+					} else {
+						sendHTML(bot, chatID, fmt.Sprintf("📨 <i>Запуск agy CLI (новая сессия, модель: <b>%s</b>)...</i>", html.EscapeString(activeModel)))
+					}
+				} else if activeConv != "" {
+					sendHTML(bot, chatID, fmt.Sprintf("📨 <i>Промпт отправлен агенту...</i> (сессия: <code>%s</code>)", html.EscapeString(activeConv)))
+				} else {
+					sendHTML(bot, chatID, fmt.Sprintf("📨 <i>Создаю новую сессию Antigravity (модель: <b>%s</b>)...</i>", html.EscapeString(activeModel)))
+				}
+
+				manager.SetStepUpdateHandler(nil)
+				go func(pText string) {
+					if err := manager.SendPrompt(pText); err != nil {
+						sendHTML(bot, chatID, "❌ <b>Ошибка отправки:</b> "+html.EscapeString(err.Error()))
+					}
+				}(promptText)
+				return
+			}
+
+			// Компактный live-статус с таймером и спиннером
+			tracker := NewLiveStatusTracker(bot, chatID, activeModel)
+			manager.SetStepUpdateHandler(func(su StepUpdate) {
+				tracker.RecordStep(su)
+			})
+
+			go func(pText string) {
+				defer manager.SetStepUpdateHandler(nil)
+				err := manager.SendPrompt(pText)
+				tracker.Finish(err)
+				if err != nil {
+					sendHTML(bot, chatID, "❌ <b>Ошибка отправки:</b> "+html.EscapeString(err.Error()))
+				}
+			}(promptText)
+		}
+
 		switch {
 		case text == "/help":
 			helpMsg := "<b>🤖 Команды Telegram-контроллера AI-агента:</b>\n\n" +
 				"• <code>/prompt &lt;текст&gt;</code> или обычный текст — отправить промпт (<b>автозапуск</b>, если агент выключен)\n" +
+				"• <code>/mode</code> или <code>/verbose</code> — переключить режим вывода (Компактный live-статус / Подробный)\n" +
 				"• <code>/new</code> — начать новый диалог с чистого листа\n" +
 				"• <code>/model</code> или <code>/models</code> — интерактивное меню с кнопками для выбора модели\n" +
 				"• <code>/model &lt;id&gt;</code> — переключить модель по имени/алиасу (например, <code>/model flash</code>)\n" +
@@ -1360,6 +1715,15 @@ func main() {
 				"• <code>/reset</code> — сбросить контекст (начать новый диалог)\n" +
 				"• <code>/rollback</code> — экстренный откат (<code>git restore . &amp;&amp; git clean -fd</code>)"
 			sendHTML(bot, chatID, helpMsg)
+
+		case text == "/verbose" || text == "/mode":
+			newVal := !isVerbose.Load()
+			isVerbose.Store(newVal)
+			if newVal {
+				sendHTML(bot, chatID, "🔊 <b>Режим вывода: Подробный</b>\nВсе промежуточные шаги и инструменты отправляются отдельными сообщениями.")
+			} else {
+				sendHTML(bot, chatID, "🔇 <b>Режим вывода: Компактный (Live статус)</b>\nСлужебный спам отключен. Статус выполнения, таймер и текущие действия обновляются в одном сообщении.")
+			}
 
 		case text == "/sessions":
 			convs := manager.ListRecentConversations(5)
@@ -1481,55 +1845,10 @@ func main() {
 				sendHTML(bot, chatID, "ℹ️ Укажите текст промпта: <code>/prompt &lt;текст&gt;</code>")
 				continue
 			}
-
-			manager.mu.Lock()
-			activeConv := manager.conversationID
-			activeModel := manager.currentModel.Name
-			isAgy := manager.currentModel.Provider == "agy"
-			manager.mu.Unlock()
-
-			if isAgy {
-				if activeConv != "" {
-					sendHTML(bot, chatID, fmt.Sprintf("📨 <i>Промпт отправлен agy CLI...</i> (контекст: <code>%s</code>)", html.EscapeString(activeConv)))
-				} else {
-					sendHTML(bot, chatID, fmt.Sprintf("📨 <i>Запуск agy CLI (новая сессия, модель: <b>%s</b>)...</i>", html.EscapeString(activeModel)))
-				}
-			} else if activeConv != "" {
-				sendHTML(bot, chatID, fmt.Sprintf("📨 <i>Промпт отправлен агенту...</i> (сессия: <code>%s</code>)", html.EscapeString(activeConv)))
-			} else {
-				sendHTML(bot, chatID, fmt.Sprintf("📨 <i>Создаю новую сессию Antigravity (модель: <b>%s</b>)...</i>", html.EscapeString(activeModel)))
-			}
-
-			go func(pText string) {
-				if err := manager.SendPrompt(pText); err != nil {
-					sendHTML(bot, chatID, "❌ <b>Ошибка отправки:</b> "+html.EscapeString(err.Error()))
-				}
-			}(promptText)
+			executePrompt(promptText)
 
 		default:
-			manager.mu.Lock()
-			activeConv := manager.conversationID
-			activeModel := manager.currentModel.Name
-			isAgy := manager.currentModel.Provider == "agy"
-			manager.mu.Unlock()
-
-			if isAgy {
-				if activeConv != "" {
-					sendHTML(bot, chatID, fmt.Sprintf("📨 <i>Промпт отправлен agy CLI...</i> (контекст: <code>%s</code>)", html.EscapeString(activeConv)))
-				} else {
-					sendHTML(bot, chatID, fmt.Sprintf("📨 <i>Запуск agy CLI (новая сессия, модель: <b>%s</b>)...</i>", html.EscapeString(activeModel)))
-				}
-			} else if activeConv != "" {
-				sendHTML(bot, chatID, fmt.Sprintf("📨 <i>Промпт отправлен агенту...</i> (сессия: <code>%s</code>)", html.EscapeString(activeConv)))
-			} else {
-				sendHTML(bot, chatID, fmt.Sprintf("📨 <i>Создаю новую сессию Antigravity (модель: <b>%s</b>)...</i>", html.EscapeString(activeModel)))
-			}
-
-			go func(pText string) {
-				if err := manager.SendPrompt(pText); err != nil {
-					sendHTML(bot, chatID, "❌ <b>Ошибка отправки:</b> "+html.EscapeString(err.Error()))
-				}
-			}(text)
+			executePrompt(text)
 		}
 	}
 }
