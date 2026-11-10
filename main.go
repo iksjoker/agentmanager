@@ -1712,6 +1712,7 @@ func main() {
 				"• <code>/diff</code> — показать текущие изменения <code>git diff</code>\n" +
 				"• <code>/start</code> — запустить/проверить сессию агента\n" +
 				"• <code>/stop</code> или <code>/kill</code> — остановить агента (любой новый промпт запустит его снова)\n" +
+				"• <code>/restart</code> — перезапустить службу Telegram-контроллера (systemd)\n" +
 				"• <code>/reset</code> — сбросить контекст (начать новый диалог)\n" +
 				"• <code>/rollback</code> — экстренный откат (<code>git restore . &amp;&amp; git clean -fd</code>)"
 			sendHTML(bot, chatID, helpMsg)
@@ -1813,6 +1814,14 @@ func main() {
 		case text == "/stop" || text == "/kill":
 			_ = manager.Stop()
 			sendHTML(bot, chatID, "🛑 <b>Агент остановлен / слежение отключено.</b>\n<i>Любое следующее сообщение автоматически запустит агента заново.</i>")
+
+		case text == "/restart":
+			sendHTML(bot, chatID, "🔄 <b>Перезапуск службы контроллера...</b>\nБот перезапустится и применит обновления через 2 секунды.")
+			go func() {
+				time.Sleep(1500 * time.Millisecond)
+				cmd := exec.Command("systemctl", "--user", "restart", "agent-tg.service")
+				_ = cmd.Run()
+			}()
 
 		case text == "/start":
 			if err := manager.Start(); err != nil {
