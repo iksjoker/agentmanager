@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -418,5 +419,79 @@ echo '{"event":"result","result":{"conversation_id":"compact-conv-1","status":"S
 		t.Fatalf("expected only final response in htmlMessages, got: %v", htmlMessages)
 	}
 }
+
+func TestExtractMediaPaths(t *testing.T) {
+	tmpDir := t.TempDir()
+	img1 := filepath.Join(tmpDir, "logo.png")
+	vid1 := filepath.Join(tmpDir, "demo.mp4")
+	_ = os.WriteFile(img1, []byte("fake png content"), 0644)
+	_ = os.WriteFile(vid1, []byte("fake mp4 content"), 0644)
+
+	text := fmt.Sprintf(`
+Вот результаты работы:
+![Вариант 1](file://%s)
+Посмотрите видео демонстрации: [Видео](%s)
+Дубликат не должен отправляться дважды: %s
+Несуществующий файл: ![Missing](/tmp/does_not_exist_12345.png)
+`, img1, vid1, img1)
+
+	items := extractMediaPaths(text, tmpDir, "", nil)
+	if len(items) != 2 {
+		t.Fatalf("expected 2 media items, got %d: %v", len(items), items)
+	}
+
+	if items[0].Path != img1 || !strings.Contains(items[0].Caption, "Вариант 1") {
+		t.Errorf("unexpected item 0: %+v", items[0])
+	}
+	if items[1].Path != vid1 || !strings.Contains(items[1].Caption, "Видео") {
+		t.Errorf("unexpected item 1: %+v", items[1])
+	}
+}
+
+func TestResolveFilePath(t *testing.T) {
+	tmpDir := t.TempDir()
+	workDir := filepath.Join(tmpDir, "workspace")
+	brainDir := filepath.Join(tmpDir, "brain")
+	convDir := filepath.Join(brainDir, "conv-xyz")
+	_ = os.MkdirAll(workDir, 0755)
+	_ = os.MkdirAll(convDir, 0755)
+
+	mainFile := filepath.Join(workDir, "main.go")
+	_ = os.WriteFile(mainFile, []byte("package main"), 0644)
+
+	artifactImg := filepath.Join(convDir, "logo_opt.png")
+	_ = os.WriteFile(artifactImg, []byte("fake-logo"), 0644)
+
+	mgr := &AgentManager{
+		workDir:        workDir,
+		brainDir:       brainDir,
+		conversationID: "conv-xyz",
+	}
+
+	// 1. Resolve relative to workDir
+	p1 := mgr.ResolveFilePath("main.go")
+	if p1 != mainFile {
+		t.Errorf("expected %q, got %q", mainFile, p1)
+	}
+
+	// 2. Resolve artifact inside brain session by basename
+	p2 := mgr.ResolveFilePath("logo_opt.png")
+	if p2 != artifactImg {
+		t.Errorf("expected %q, got %q", artifactImg, p2)
+	}
+
+	// 3. Resolve absolute path
+	p3 := mgr.ResolveFilePath(artifactImg)
+	if p3 != artifactImg {
+		t.Errorf("expected %q, got %q", artifactImg, p3)
+	}
+
+	// 4. Nonexistent file
+	p4 := mgr.ResolveFilePath("nonexistent_file.xyz")
+	if p4 != "" {
+		t.Errorf("expected empty string for nonexistent file, got %q", p4)
+	}
+}
+
 
 

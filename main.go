@@ -149,6 +149,10 @@ type transcriptEntry struct {
 		Name string            `json:"name"`
 		Args map[string]string `json:"args"`
 	} `json:"tool_calls"`
+	Media []struct {
+		MimeType string `json:"mime_type"`
+		URI      string `json:"uri"`
+	} `json:"media"`
 }
 
 type StepUpdate struct {
@@ -421,6 +425,229 @@ func (t *LiveStatusTracker) Finish(err error) {
 	_, _ = bot.Send(edit)
 }
 
+var autoMediaExtensions = map[string]string{
+	".png":  "photo",
+	".jpg":  "photo",
+	".jpeg": "photo",
+	".webp": "photo",
+	".bmp":  "photo",
+	".gif":  "animation",
+	".mp4":  "video",
+	".webm": "video",
+	".mov":  "video",
+	".pdf":  "doc",
+}
+
+type MediaItem struct {
+	Path    string
+	Caption string
+}
+
+func extractMediaPaths(text string, workDir string, convID string, brainDirs []string) []MediaItem {
+	var results []MediaItem
+	seen := make(map[string]bool)
+
+	addItem := func(p string, customCaption string) {
+		p = strings.TrimSpace(p)
+		p = strings.TrimPrefix(p, "file://")
+		p = strings.Trim(p, `"'<>`)
+		if p == "" {
+			return
+		}
+
+		candidates := []string{p}
+		if !filepath.IsAbs(p) {
+			if workDir != "" {
+				candidates = append(candidates, filepath.Join(workDir, p))
+			}
+			for _, bDir := range brainDirs {
+				if convID != "" {
+					candidates = append(candidates, filepath.Join(bDir, convID, p))
+				}
+				candidates = append(candidates, filepath.Join(bDir, p))
+			}
+		}
+
+		for _, cand := range candidates {
+			clean := filepath.Clean(cand)
+			if seen[clean] {
+				return
+			}
+			ext := strings.ToLower(filepath.Ext(clean))
+			if _, ok := autoMediaExtensions[ext]; !ok {
+				continue
+			}
+			info, err := os.Stat(clean)
+			if err == nil && !info.IsDir() && info.Size() > 0 && info.Size() <= 50*1024*1024 {
+				seen[clean] = true
+				caption := customCaption
+				if caption == "" {
+					caption = fmt.Sprintf("📎 <code>%s</code>", html.EscapeString(filepath.Base(clean)))
+				}
+				results = append(results, MediaItem{Path: clean, Caption: caption})
+				return
+			}
+		}
+	}
+
+	// 1. Markdown images: ![caption](path)
+	mdImageRe := regexp.MustCompile(`!\[([^\]]*)\]\(([^)]+)\)`)
+	for _, m := range mdImageRe.FindAllStringSubmatch(text, -1) {
+		if len(m) > 2 {
+			caption := strings.TrimSpace(m[1])
+			if caption != "" {
+				caption = fmt.Sprintf("🖼 <b>%s</b>", html.EscapeString(caption))
+			}
+			addItem(m[2], caption)
+		}
+	}
+
+	// 2. Markdown links: [caption](path)
+	mdLinkRe := regexp.MustCompile(`\[([^\]]*)\]\(([^)]+)\)`)
+	for _, m := range mdLinkRe.FindAllStringSubmatch(text, -1) {
+		if len(m) > 2 {
+			caption := strings.TrimSpace(m[1])
+			if caption != "" {
+				caption = fmt.Sprintf("📎 <b>%s</b>", html.EscapeString(caption))
+			}
+			addItem(m[2], caption)
+		}
+	}
+
+	// 3. Absolute file paths or file:// paths with media extensions
+	fileRe := regexp.MustCompile(`(?:file://)?(/[a-zA-Z0-9_\-./]+\.(?:png|jpg|jpeg|webp|gif|mp4|webm|mov|pdf))`)
+	for _, m := range fileRe.FindAllStringSubmatch(text, -1) {
+		if len(m) > 1 {
+			addItem(m[1], "")
+		}
+	}
+
+	return results
+}
+
+func findNewMediaFiles(dirs []string, since time.Time) []string {
+	var result []string
+	seen := make(map[string]bool)
+
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		_ = filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+			if err != nil {
+				return nil
+			}
+			if info.IsDir() {
+				base := filepath.Base(path)
+				if (strings.HasPrefix(base, ".") && base != ".gemini" && base != ".system_generated") ||
+					base == "node_modules" || base == ".git" || base == ".venv" {
+					if path != dir {
+						return filepath.SkipDir
+					}
+				}
+				return nil
+			}
+			ext := strings.ToLower(filepath.Ext(path))
+			if _, ok := autoMediaExtensions[ext]; !ok {
+				return nil
+			}
+			if info.ModTime().After(since) && info.Size() > 0 && info.Size() <= 50*1024*1024 {
+				clean := filepath.Clean(path)
+				if !seen[clean] {
+					seen[clean] = true
+					result = append(result, clean)
+				}
+			}
+			return nil
+		})
+	}
+	return result
+}
+
+func sendMediaFile(bot *tgbotapi.BotAPI, chatID int64, filePath string, caption string) error {
+	if bot == nil || chatID == 0 {
+		return nil
+	}
+	info, err := os.Stat(filePath)
+	if err != nil || info.IsDir() || info.Size() == 0 {
+		return fmt.Errorf("файл недоступен или пуст")
+	}
+	if info.Size() > 50*1024*1024 {
+		return fmt.Errorf("размер файла (%d байт) превышает лимит Telegram 50МБ", info.Size())
+	}
+
+	ext := strings.ToLower(filepath.Ext(filePath))
+	kind := autoMediaExtensions[ext]
+
+	if len([]rune(caption)) > 1000 {
+		caption = string([]rune(caption)[:997]) + "..."
+	}
+
+	switch kind {
+	case "photo":
+		photo := tgbotapi.NewPhoto(chatID, tgbotapi.FilePath(filePath))
+		if caption != "" {
+			photo.Caption = caption
+			photo.ParseMode = tgbotapi.ModeHTML
+		}
+		if _, err := bot.Send(photo); err != nil {
+			log.Printf("sendPhoto failed for %s (%v), fallback to sendDocument", filePath, err)
+			doc := tgbotapi.NewDocument(chatID, tgbotapi.FilePath(filePath))
+			if caption != "" {
+				doc.Caption = caption
+				doc.ParseMode = tgbotapi.ModeHTML
+			}
+			_, docErr := bot.Send(doc)
+			return docErr
+		}
+		return nil
+
+	case "video":
+		video := tgbotapi.NewVideo(chatID, tgbotapi.FilePath(filePath))
+		if caption != "" {
+			video.Caption = caption
+			video.ParseMode = tgbotapi.ModeHTML
+		}
+		if _, err := bot.Send(video); err != nil {
+			log.Printf("sendVideo failed for %s (%v), fallback to sendDocument", filePath, err)
+			doc := tgbotapi.NewDocument(chatID, tgbotapi.FilePath(filePath))
+			if caption != "" {
+				doc.Caption = caption
+				doc.ParseMode = tgbotapi.ModeHTML
+			}
+			_, docErr := bot.Send(doc)
+			return docErr
+		}
+		return nil
+
+	case "animation":
+		anim := tgbotapi.NewAnimation(chatID, tgbotapi.FilePath(filePath))
+		if caption != "" {
+			anim.Caption = caption
+			anim.ParseMode = tgbotapi.ModeHTML
+		}
+		if _, err := bot.Send(anim); err != nil {
+			doc := tgbotapi.NewDocument(chatID, tgbotapi.FilePath(filePath))
+			if caption != "" {
+				doc.Caption = caption
+				doc.ParseMode = tgbotapi.ModeHTML
+			}
+			_, docErr := bot.Send(doc)
+			return docErr
+		}
+		return nil
+
+	default: // документы, код, архивы и т.д.
+		doc := tgbotapi.NewDocument(chatID, tgbotapi.FilePath(filePath))
+		if caption != "" {
+			doc.Caption = caption
+			doc.ParseMode = tgbotapi.ModeHTML
+		}
+		_, err := bot.Send(doc)
+		return err
+	}
+}
+
 // AgentManager управляет как нативными сессиями Antigravity (через agentapi + transcript_full.jsonl),
 // так и прямыми дочерними CLI-процессами (через Stdin/Stdout pipes).
 type AgentManager struct {
@@ -440,6 +667,7 @@ type AgentManager struct {
 	startedAt    time.Time
 	onOutput     func(text string)
 	onHTML       func(htmlText string)
+	onMedia      func(filePath string, caption string)
 	onExit       func(err error)
 	onStepUpdate func(su StepUpdate)
 }
@@ -448,6 +676,161 @@ func (m *AgentManager) SetStepUpdateHandler(handler func(su StepUpdate)) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.onStepUpdate = handler
+}
+
+func (m *AgentManager) SetMediaHandler(handler func(filePath string, caption string)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onMedia = handler
+}
+
+func (m *AgentManager) brainDirs() []string {
+	home, _ := os.UserHomeDir()
+	candidates := []string{
+		filepath.Join(home, ".gemini", "antigravity-cli", "brain"),
+		filepath.Join(home, ".gemini", "antigravity", "brain"),
+	}
+	if m.brainDir != "" {
+		candidates = append([]string{m.brainDir}, candidates...)
+	}
+	var existing []string
+	seen := make(map[string]bool)
+	for _, d := range candidates {
+		clean := filepath.Clean(d)
+		if seen[clean] {
+			continue
+		}
+		seen[clean] = true
+		if info, err := os.Stat(clean); err == nil && info.IsDir() {
+			existing = append(existing, clean)
+		}
+	}
+	return existing
+}
+
+func (m *AgentManager) sendExtractedMedia(responseText string) {
+	m.mu.Lock()
+	mediaCb := m.onMedia
+	convID := m.conversationID
+	workDir := m.workDir
+	bDirs := m.brainDirs()
+	startedAt := m.startedAt
+	m.mu.Unlock()
+
+	if mediaCb == nil {
+		return
+	}
+
+	seen := make(map[string]bool)
+
+	// 1. Ссылки из текста ответа
+	if responseText != "" {
+		items := extractMediaPaths(responseText, workDir, convID, bDirs)
+		for _, it := range items {
+			if !seen[it.Path] {
+				seen[it.Path] = true
+				mediaCb(it.Path, it.Caption)
+			}
+		}
+	}
+
+	// 2. Новые файлы, сгенерированные в директориях сессии или проекта
+	var searchDirs []string
+	if convID != "" {
+		for _, b := range bDirs {
+			searchDirs = append(searchDirs, filepath.Join(b, convID))
+		}
+	}
+	searchDirs = append(searchDirs, workDir)
+	newFiles := findNewMediaFiles(searchDirs, startedAt)
+	for _, f := range newFiles {
+		if !seen[f] {
+			seen[f] = true
+			caption := fmt.Sprintf("📎 <code>%s</code>", html.EscapeString(filepath.Base(f)))
+			mediaCb(f, caption)
+		}
+	}
+}
+
+// ResolveFilePath ищет файл по относительному или абсолютному пути в рабочей директории и brain директориях.
+func (m *AgentManager) ResolveFilePath(reqPath string) string {
+	m.mu.Lock()
+	workDir := m.workDir
+	convID := m.conversationID
+	bDirs := m.brainDirs()
+	m.mu.Unlock()
+
+	reqPath = strings.TrimSpace(reqPath)
+	reqPath = strings.TrimPrefix(reqPath, "file://")
+	reqPath = strings.Trim(reqPath, `"'`)
+	if reqPath == "" {
+		return ""
+	}
+
+	// 1. Прямой абсолютный путь
+	if filepath.IsAbs(reqPath) {
+		if info, err := os.Stat(reqPath); err == nil && !info.IsDir() {
+			return reqPath
+		}
+	}
+
+	// 2. В рабочей директории
+	workCandidate := filepath.Join(workDir, reqPath)
+	if info, err := os.Stat(workCandidate); err == nil && !info.IsDir() {
+		return workCandidate
+	}
+
+	// 3. В директории сессии brain
+	for _, bDir := range bDirs {
+		if convID != "" {
+			sessionCandidate := filepath.Join(bDir, convID, reqPath)
+			if info, err := os.Stat(sessionCandidate); err == nil && !info.IsDir() {
+				return sessionCandidate
+			}
+		}
+	}
+
+	// 4. Поиск по basename
+	base := filepath.Base(reqPath)
+	var found string
+	for _, bDir := range bDirs {
+		if convID != "" {
+			sessionDir := filepath.Join(bDir, convID)
+			_ = filepath.Walk(sessionDir, func(p string, info os.FileInfo, err error) error {
+				if err != nil || found != "" {
+					return nil
+				}
+				if !info.IsDir() && filepath.Base(p) == base {
+					found = p
+					return filepath.SkipAll
+				}
+				return nil
+			})
+			if found != "" {
+				return found
+			}
+		}
+	}
+
+	_ = filepath.Walk(workDir, func(p string, info os.FileInfo, err error) error {
+		if err != nil || found != "" {
+			return nil
+		}
+		if info.IsDir() {
+			d := filepath.Base(p)
+			if d == ".git" || d == "node_modules" || d == ".venv" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if filepath.Base(p) == base {
+			found = p
+			return filepath.SkipAll
+		}
+		return nil
+	})
+
+	return found
 }
 
 func NewAgentManager(workDir string, models map[string]ModelConfig, onOutput func(string), onHTML func(string), onExit func(error)) *AgentManager {
@@ -507,13 +890,19 @@ func (m *AgentManager) stopWatcherLocked() {
 }
 
 // transcriptPath возвращает путь к компактному логу (transcript.jsonl), который значительно легче
-// и быстрее для парсинга, или fallback на transcript_full.jsonl.
+// и быстрее для парсинга, или fallback на transcript_full.jsonl, проверяя все известные brain директории.
 func (m *AgentManager) transcriptPath(convID string) string {
-	compact := filepath.Join(m.brainDir, convID, ".system_generated", "logs", "transcript.jsonl")
-	if _, err := os.Stat(compact); err == nil {
-		return compact
+	for _, bDir := range m.brainDirs() {
+		compact := filepath.Join(bDir, convID, ".system_generated", "logs", "transcript.jsonl")
+		if _, err := os.Stat(compact); err == nil {
+			return compact
+		}
+		full := filepath.Join(bDir, convID, ".system_generated", "logs", "transcript_full.jsonl")
+		if _, err := os.Stat(full); err == nil {
+			return full
+		}
 	}
-	return filepath.Join(m.brainDir, convID, ".system_generated", "logs", "transcript_full.jsonl")
+	return filepath.Join(m.brainDir, convID, ".system_generated", "logs", "transcript.jsonl")
 }
 
 func (m *AgentManager) initExistingOffset(convID string) (int, int64) {
@@ -668,6 +1057,20 @@ func (m *AgentManager) formatAndSendStep(entry transcriptEntry) {
 		m.onHTML(strings.Join(toolsSummary, "\n"))
 	}
 
+	if len(entry.Media) > 0 {
+		m.mu.Lock()
+		mediaCb := m.onMedia
+		m.mu.Unlock()
+		if mediaCb != nil {
+			for _, med := range entry.Media {
+				p := strings.TrimPrefix(med.URI, "file://")
+				if info, err := os.Stat(p); err == nil && !info.IsDir() {
+					mediaCb(p, fmt.Sprintf("📎 <code>%s</code>", html.EscapeString(filepath.Base(p))))
+				}
+			}
+		}
+	}
+
 	content := strings.TrimSpace(entry.Content)
 	if content != "" {
 		if m.onHTML != nil {
@@ -675,6 +1078,7 @@ func (m *AgentManager) formatAndSendStep(entry transcriptEntry) {
 		} else if m.onOutput != nil {
 			m.onOutput(content)
 		}
+		m.sendExtractedMedia(content)
 	}
 }
 
@@ -967,6 +1371,7 @@ func (m *AgentManager) runAgyPrompt(prompt string) error {
 		} else if m.onOutput != nil {
 			m.onOutput(finalResponse)
 		}
+		m.sendExtractedMedia(finalResponse)
 	} else if waitErr != nil {
 		return fmt.Errorf("agy завершился с кодом ошибки: %w", waitErr)
 	}
@@ -1154,45 +1559,51 @@ func (m *AgentManager) SwitchModel(modelID string) (ModelConfig, error) {
 
 // GetLatestConversation возвращает ID последнего обновленного диалога Antigravity.
 func (m *AgentManager) GetLatestConversation() string {
-	entries, err := os.ReadDir(m.brainDir)
-	if err != nil {
-		return ""
-	}
 	var latestID string
 	var latestTime time.Time
-	for _, e := range entries {
-		if !e.IsDir() || !uuidRegex.MatchString(e.Name()) {
+	for _, bDir := range m.brainDirs() {
+		entries, err := os.ReadDir(bDir)
+		if err != nil {
 			continue
 		}
-		tPath := m.transcriptPath(e.Name())
-		if st, err := os.Stat(tPath); err == nil {
-			if st.ModTime().After(latestTime) {
-				latestTime = st.ModTime()
-				latestID = e.Name()
+		for _, e := range entries {
+			if !e.IsDir() || !uuidRegex.MatchString(e.Name()) {
+				continue
+			}
+			tPath := m.transcriptPath(e.Name())
+			if st, err := os.Stat(tPath); err == nil {
+				if st.ModTime().After(latestTime) {
+					latestTime = st.ModTime()
+					latestID = e.Name()
+				}
 			}
 		}
 	}
 	return latestID
 }
 
-// ListRecentConversations возвращает список последних диалогов в ~/.gemini/antigravity/brain.
+// ListRecentConversations возвращает список последних диалогов во всех brain директориях.
 func (m *AgentManager) ListRecentConversations(limit int) []string {
-	entries, err := os.ReadDir(m.brainDir)
-	if err != nil {
-		return nil
-	}
 	type convItem struct {
 		id      string
 		modTime time.Time
 	}
 	var items []convItem
-	for _, e := range entries {
-		if !e.IsDir() || !uuidRegex.MatchString(e.Name()) {
+	seen := make(map[string]bool)
+	for _, bDir := range m.brainDirs() {
+		entries, err := os.ReadDir(bDir)
+		if err != nil {
 			continue
 		}
-		tPath := m.transcriptPath(e.Name())
-		if st, err := os.Stat(tPath); err == nil {
-			items = append(items, convItem{id: e.Name(), modTime: st.ModTime()})
+		for _, e := range entries {
+			if !e.IsDir() || !uuidRegex.MatchString(e.Name()) || seen[e.Name()] {
+				continue
+			}
+			seen[e.Name()] = true
+			tPath := m.transcriptPath(e.Name())
+			if st, err := os.Stat(tPath); err == nil {
+				items = append(items, convItem{id: e.Name(), modTime: st.ModTime()})
+			}
 		}
 	}
 	sort.Slice(items, func(i, j int) bool {
@@ -1547,6 +1958,12 @@ func main() {
 		},
 	)
 
+	manager.SetMediaHandler(func(filePath string, caption string) {
+		if err := sendMediaFile(bot, allowedChatID.Load(), filePath, caption); err != nil {
+			log.Printf("Ошибка отправки медиа-файла %s: %v", filePath, err)
+		}
+	})
+
 	if os.Getenv("AUTO_START") != "false" {
 		if err := manager.Start(); err != nil {
 			log.Printf("Предупреждение при автозапуске агента: %v", err)
@@ -1702,6 +2119,7 @@ func main() {
 		case text == "/help":
 			helpMsg := "<b>🤖 Команды Telegram-контроллера AI-агента:</b>\n\n" +
 				"• <code>/prompt &lt;текст&gt;</code> или обычный текст — отправить промпт (<b>автозапуск</b>, если агент выключен)\n" +
+				"• <code>/file &lt;имя_или_путь&gt;</code> — отправить файл/картинку из проекта или сессии в чат\n" +
 				"• <code>/mode</code> или <code>/verbose</code> — переключить режим вывода (Компактный live-статус / Подробный)\n" +
 				"• <code>/new</code> — начать новый диалог с чистого листа\n" +
 				"• <code>/model</code> или <code>/models</code> — интерактивное меню с кнопками для выбора модели\n" +
@@ -1716,6 +2134,24 @@ func main() {
 				"• <code>/reset</code> — сбросить контекст (начать новый диалог)\n" +
 				"• <code>/rollback</code> — экстренный откат (<code>git restore . &amp;&amp; git clean -fd</code>)"
 			sendHTML(bot, chatID, helpMsg)
+
+		case strings.HasPrefix(text, "/file ") || strings.HasPrefix(text, "/get "):
+			parts := strings.Fields(text)
+			if len(parts) < 2 {
+				sendHTML(bot, chatID, "ℹ️ Укажите имя или путь к файлу: <code>/file &lt;имя_или_путь&gt;</code>")
+				continue
+			}
+			reqPath := strings.TrimSpace(strings.TrimPrefix(text, parts[0]))
+			reqPath = strings.TrimSpace(reqPath)
+			resolved := manager.ResolveFilePath(reqPath)
+			if resolved == "" {
+				sendHTML(bot, chatID, fmt.Sprintf("❌ Файл не найден: <code>%s</code>", html.EscapeString(reqPath)))
+				continue
+			}
+			caption := fmt.Sprintf("📄 <code>%s</code>", html.EscapeString(filepath.Base(resolved)))
+			if err := sendMediaFile(bot, chatID, resolved, caption); err != nil {
+				sendHTML(bot, chatID, fmt.Sprintf("❌ Ошибка отправки файла: %s", html.EscapeString(err.Error())))
+			}
 
 		case text == "/verbose" || text == "/mode":
 			newVal := !isVerbose.Load()
