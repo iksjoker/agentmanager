@@ -37,9 +37,14 @@ type ModelConfig struct {
 
 var ansiRegex = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]|\x1b\].*?\x07`)
 var uuidRegex = regexp.MustCompile(`[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`)
+var htmlTagRegex = regexp.MustCompile(`<[^>]*>`)
 
 func stripANSI(s string) string {
 	return ansiRegex.ReplaceAllString(s, "")
+}
+
+func stripHTMLTags(s string) string {
+	return htmlTagRegex.ReplaceAllString(s, "")
 }
 
 func resolveAgentAPIBin() string {
@@ -2067,10 +2072,30 @@ func main() {
 
 		text := strings.TrimSpace(update.Message.Text)
 		if text == "" {
+			text = strings.TrimSpace(update.Message.Caption)
+		}
+		if text == "" {
 			continue
 		}
 
 		executePrompt := func(promptText string) {
+			if update.Message.ReplyToMessage != nil {
+				replyContext := ""
+				if cap := strings.TrimSpace(update.Message.ReplyToMessage.Caption); cap != "" {
+					replyContext = cap
+				} else if txt := strings.TrimSpace(update.Message.ReplyToMessage.Text); txt != "" {
+					replyContext = txt
+				}
+				if replyContext != "" {
+					cleanReply := stripHTMLTags(replyContext)
+					cleanReply = strings.TrimSpace(cleanReply)
+					if len([]rune(cleanReply)) > 250 {
+						cleanReply = string([]rune(cleanReply)[:247]) + "..."
+					}
+					promptText = fmt.Sprintf("[Ответ на сообщение: %q]\n%s", cleanReply, promptText)
+				}
+			}
+
 			manager.mu.Lock()
 			activeConv := manager.conversationID
 			activeModel := manager.currentModel.Name

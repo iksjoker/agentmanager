@@ -493,5 +493,14 @@ func TestResolveFilePath(t *testing.T) {
 	}
 }
 
+func TestStripHTMLTags(t *testing.T) {
+	input := `🖼 <b>Вариант 3: Smart Calendar Spark</b><br><div>Text</div>`
+	expected := `🖼 Вариант 3: Smart Calendar SparkText`
+	res := stripHTMLTags(input)
+	if res != expected {
+		t.Errorf("expected %q, got %q", expected, res)
+	}
+}
+
 
 
