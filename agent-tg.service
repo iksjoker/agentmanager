@@ -1,0 +1,15 @@
+[Unit]
+Description=Telegram Controller for Antigravity & Gemini Agents
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Projects/agentmanager
+EnvironmentFile=%h/Projects/agentmanager/.env
+ExecStart=%h/Projects/agentmanager/agent-controller
+Restart=always
+RestartSec=5
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:%h/.local/bin:%h/.gemini/antigravity/bin
+
+[Install]
+WantedBy=default.target
