@@ -131,22 +131,33 @@ func TestResolveModelAlias(t *testing.T) {
 		input    string
 		expected string
 	}{
-		{"flash", "flash"},
-		{"3.8", "flash"},
-		{"gemini 3.8 flash", "flash"},
-		{"gemini-3.8-flash", "flash"},
-		{"flash-medium", "flash"},
-		{"flash-madium", "flash"},
-		{"fast", "flash"},
-		{"pro", "pro"},
-		{"gemini-pro-api", "pro"},
+		{"orchestrator neon", "orchestrator-neon"},
+		{"orchestartor neon", "orchestrator-neon"},
+		{"gemini-pro-orchestrator-neon", "orchestrator-neon"},
+		{"orchestrator", "gemini-pro-orchestrator"},
+		{"orchestrator argon", "gemini-pro-orchestrator-argon"},
+		{"neon", "neon"},
+		{"pro", "neon"},
+		{"gemini-pro-api", "neon"},
+		{"cli-pro", "neon"},
+		{"carbon", "carbon"},
+		{"flash", "carbon"},
+		{"3.8", "carbon"},
+		{"gemini 3.8 flash", "carbon"},
+		{"gemini-3.8-flash", "carbon"},
+		{"flash-medium", "carbon"},
+		{"flash-madium", "carbon"},
+		{"fast", "carbon"},
+		{"cli-flash", "carbon"},
+		{"claude", "claude"},
+		{"opus", "opus"},
 		{"flash-lite", "flash-lite"},
 		{"lite", "flash-lite"},
-		{"cli-flash", "cli-flash"},
-		{"cli-pro", "cli-pro"},
 		{"gemini", "gemini-pro"},
 		{"qwen", "local-qwen"},
 		{"ollama", "local-qwen"},
+		{"gemini-4-neon-xhigh", "gemini-4-neon-xhigh"},
+		{"gemini-4-hydrogen-high", "gemini-4-hydrogen-high"},
 		{"custom-id", "custom-id"},
 	}
 
@@ -160,19 +171,28 @@ func TestResolveModelAlias(t *testing.T) {
 
 func TestModelMenuAndKeyboard(t *testing.T) {
 	models := defaultModels("")
-	menuText, kb := renderModelMenu(models, "flash")
+	mgr := NewAgentManager(t.TempDir(), models, nil, nil, nil)
+	if mgr.CurrentModel().ID != "orchestrator-neon" {
+		t.Fatalf("expected default model 'orchestrator-neon', got %q", mgr.CurrentModel().ID)
+	}
 
-	if !strings.Contains(menuText, "Flash") || !strings.Contains(menuText, "Pro") {
+	menuText, kb := renderModelMenu(models, "orchestrator-neon")
+
+	if !strings.Contains(menuText, "Orchestrator (Neon)") || !strings.Contains(menuText, "Neon") || !strings.Contains(menuText, "Carbon") {
 		t.Fatalf("menuText missing model names: %s", menuText)
 	}
 
 	foundActive := false
+	foundRefresh := false
 	for _, row := range kb.InlineKeyboard {
 		for _, btn := range row {
+			if btn.CallbackData != nil && *btn.CallbackData == "model:__refresh__" {
+				foundRefresh = true
+			}
 			if strings.Contains(btn.Text, "✅") {
 				foundActive = true
-				if *btn.CallbackData != "model:flash" {
-					t.Fatalf("expected active button callback model:flash, got %s", *btn.CallbackData)
+				if *btn.CallbackData != "model:orchestrator-neon" {
+					t.Fatalf("expected active button callback model:orchestrator-neon, got %s", *btn.CallbackData)
 				}
 			}
 		}
@@ -180,6 +200,120 @@ func TestModelMenuAndKeyboard(t *testing.T) {
 
 	if !foundActive {
 		t.Fatal("expected active model marker ✅ in keyboard")
+	}
+	if !foundRefresh {
+		t.Fatal("expected refresh button model:__refresh__ in keyboard")
+	}
+}
+
+func TestParseAgyModelsOutput(t *testing.T) {
+	raw := "\x1b[2K\ngemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n\n" +
+		"gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n" +
+		"claude-opus-5-5-high   Claude Opus 5.5 (High)\n" +
+		"gemini-4-neon-xhigh\tDuplicate Should Ignore\n"
+
+	parsed := parseAgyModelsOutput(raw)
+	if len(parsed) != 3 {
+		t.Fatalf("expected 3 parsed models, got %d: %+v", len(parsed), parsed)
+	}
+	if parsed[0].ID != "gemini-4-neon-xhigh" || parsed[0].Name != "Gemini 4 Neon (XHigh)" {
+		t.Errorf("unexpected item 0: %+v", parsed[0])
+	}
+	if parsed[1].ID != "gemini-pro-orchestrator-neon" || parsed[1].Name != "Orchestrator (Neon)" {
+		t.Errorf("unexpected item 1: %+v", parsed[1])
+	}
+	if parsed[2].ID != "claude-opus-5-5-high" || parsed[2].Name != "Claude Opus 5.5 (High)" {
+		t.Errorf("unexpected item 2: %+v", parsed[2])
+	}
+}
+
+func TestResolveAndSwitchDynamicAgyModel(t *testing.T) {
+	models := defaultModels("")
+	mgr := NewAgentManager(t.TempDir(), models, nil, nil, nil)
+	mgr.MergeAgyModels([]AgyModelInfo{
+		{ID: "gemini-pro-orchestrator-neon", Name: "Orchestrator (Neon)"},
+		{ID: "gemini-4-neon-high", Name: "Gemini 4 Neon (High)"},
+		{ID: "gemini-4-neon-xhigh", Name: "Gemini 4 Neon (XHigh)"},
+		{ID: "gemini-4-carbon-medium", Name: "Gemini 4 Carbon (Medium)"},
+		{ID: "gemini-4-hydrogen-high", Name: "Gemini 4 Hydrogen (High)"},
+		{ID: "claude-sonnet-5-5-medium", Name: "Claude Sonnet 5.5 (Medium)"},
+		{ID: "claude-opus-5-5-medium", Name: "Claude Opus 5.5 (Medium)"},
+		{ID: "gemini-4-carbon-low", Name: "Gemini 4 Carbon (Low)"},
+	})
+
+	cases := []struct {
+		query    string
+		expected string
+	}{
+		{"orchestartor neon", "orchestrator-neon"},
+		{"Orchestrator (Neon)", "orchestrator-neon"},
+		{"gemini-4-neon-xhigh", "gemini-4-neon-xhigh"},
+		{"neon xhigh", "gemini-4-neon-xhigh"},
+		{"hydrogen high", "gemini-4-hydrogen-high"},
+	}
+
+	for _, tc := range cases {
+		got := mgr.ResolveModel(tc.query)
+		if got != tc.expected {
+			t.Errorf("ResolveModel(%q) = %q, expected %q", tc.query, got, tc.expected)
+			continue
+		}
+		if _, err := mgr.SwitchModel(got); err != nil {
+			t.Errorf("SwitchModel(%q) failed: %v", got, err)
+		}
+	}
+}
+
+func TestAgyPromptErrorHandling(t *testing.T) {
+	tmpDir := t.TempDir()
+	mockScript := filepath.Join(tmpDir, "mock_agy_err.sh")
+	scriptContent := `#!/bin/sh
+echo "error: invalid model selection"
+echo '{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"invalid model selection: unknown model"}}'
+exit 1
+`
+	if err := os.WriteFile(mockScript, []byte(scriptContent), 0755); err != nil {
+		t.Fatalf("failed to write mock script: %v", err)
+	}
+
+	var outputHTML string
+	var mu sync.Mutex
+	models := map[string]ModelConfig{
+		"mock-err": {
+			ID:        "mock-err",
+			Name:      "Mock Err",
+			Provider:  "agy",
+			Command:   mockScript,
+			Args:      []string{},
+			IsDefault: true,
+		},
+	}
+
+	mgr := NewAgentManager(
+		tmpDir,
+		models,
+		nil,
+		func(html string) {
+			mu.Lock()
+			outputHTML += html + "\n"
+			mu.Unlock()
+		},
+		nil,
+	)
+
+	err := mgr.SendPrompt("ping")
+	if err == nil {
+		t.Fatal("expected SendPrompt to return error on ERROR result")
+	}
+	if !strings.Contains(err.Error(), "invalid model selection") {
+		t.Fatalf("expected error reason in returned error, got: %v", err)
+	}
+
+	mu.Lock()
+	captured := outputHTML
+	mu.Unlock()
+	if strings.Contains(captured, "Ответ агента") {
+		t.Fatalf("raw stderr leaked as normal agent response: %s", captured)
 	}
 }
 

@@ -3,7 +3,7 @@
 <div align="center">
 
 [![Go](https://img.shields.io/badge/Go-1.22+-00ADD8?style=for-the-badge&logo=go&logoColor=white)](https://golang.org)
-[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows%20%7C%20macOS-0078D6?style=for-the-badge&logo=linux&logoColor=white)](https://github.com)
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows%20%7C%20macOS-0078D6?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/iksjoker/agentmanager)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge)](https://opensource.org/licenses/MIT)
 [![RAM Usage](https://img.shields.io/badge/RAM-~15%20MB-brightgreen?style=for-the-badge)](#-производительность-и-архитектура)
 [![Inbound Ports](https://img.shields.io/badge/Inbound%20Ports-0%20(NAT%20Friendly)-blueviolet?style=for-the-badge)](#-безопасность-и-сетевая-модель)
@@ -43,7 +43,7 @@
 - 🪟 **Нативная кроссплатформенность**: Никаких громоздких Docker-образов или WSL. Нативно компилируется в один автономный бинарник под **Linux**, **Windows** (`.exe`) и **macOS**.
 - 🛠 **Автономные инструменты (`--dangerously-skip-permissions`)**: Агент сам запускает команды в терминале, читает и создает файлы, выполняет сборку и тесты.
 - 📡 **Стриминг событий в реальном времени**: Вы видите в Telegram каждый шаг агента по мере его выполнения (например: `🔧 Команда: go test -v ./... (run_command)`).
-- 🧠 **Управление моделями в 1 клик**: Встроенное меню с инлайн-кнопками для мгновенного переключения между **Gemini 3.8 Flash**, **Gemini 4 Argon / Pro**, **Claude Sonnet 5.5** и локальными моделями **Ollama**.
+- 🧠 **Управление моделями в 1 клик**: Встроенное меню с инлайн-кнопками для мгновенного переключения между **Orchestrator (Neon)**, **Gemini 4 Neon / Carbon**, **Claude Sonnet / Opus 5.5**, автоматическим обнаружением моделей из `agy models` и локальными моделями **Ollama**.
 - 💬 **Умное управление контекстом**: Автоматическое сохранение истории диалога (`--conversation <id>`), возможность начать с чистого листа (`/new`) или подключиться к сессии Antigravity IDE (`/attach`).
 - 🛡 **Git-контроль и безопасность**: Просмотр изменений на лету (`/diff`) и экстренный откат правок одной командой (`/rollback`).
 - 🔒 **Zero Inbound Ports & Auto-Pairing**: Работает через исходящий HTTPS Long Polling (за NAT, файрволами, без белого IP и без вебхуков). Автоматически привязывается к вашему Telegram ID при первом запуске, блокируя доступ посторонним.
@@ -92,7 +92,7 @@
 Напиши функцию валидации email и покрой ее тестами через table-driven tests
 
 AgentManager:
-⏳ [Gemini 3.8 Flash (Medium)] Обрабатываю запрос...
+⏳ [Orchestrator (Neon)] Обрабатываю запрос...
 
 AgentManager:
 🔧 Команда: go test -v ./... (run_command)
@@ -122,7 +122,7 @@ new file mode 100644
 | :--- | :--- | :--- |
 | `<текст>` или `/prompt <текст>` | Отправить задачу агенту. Ход шагов и итоговый ответ транслируются в чат. | `Поправь опечатку в README и запусти линтер` |
 | `/model` или `/models` | Открыть **интерактивное меню с инлайн-кнопками** для выбора модели в 1 клик. | `/model` |
-| `/model <алиас>` | Быстро переключить модель по имени/алиасу. | `/model pro`, `/model claude`, `/model flash` |
+| `/model <алиас>` | Быстро переключить модель по имени/алиасу или обновить список (`refresh`). | `/model orchestrator-neon`, `/model neon`, `/model claude`, `/model refresh` |
 | `/new` | Начать новый диалог с чистого листа (сбросить контекст сессии). | `/new` |
 | `/status` | Вывести текущий статус демона, модель, ID активной сессии, RAM (RSS) и `git status`. | `/status` |
 | `/diff` | Показать изменения в рабочей директории (`git diff` / `git diff --staged`). | `/diff` |
@@ -139,12 +139,16 @@ new file mode 100644
 
 | Алиас команды | Отображаемое имя | Провайдер | Назначение |
 | :--- | :--- | :--- | :--- |
-| `flash` *(по умолчанию)* | **Gemini 3.8 Flash (Medium)** | Antigravity CLI | Быстрая, отзывчивая модель для повседневных правок, тестов и скриптов. |
-| `pro` / `argon` | **Gemini 4 Argon High** | Antigravity CLI | Глубокие рассуждения, сложные архитектурные рефакторинги, алгоритмы. |
-| `claude` / `sonnet` | **Claude Sonnet 5.5** | Antigravity CLI | Альтернативный интеллектуальный движок для написания чистого кода. |
-| `flash-lite` | **Gemini 3.8 Flash Low** | Antigravity CLI | Режим экономии квот и быстрых точечных ответов. |
+| `orchestrator-neon` *(по умолчанию)* | **Orchestrator (Neon)** | Antigravity CLI | Режим оркестратора для автономного планирования и разработки. |
+| `neon` / `pro` | **Gemini 4 Neon (High)** | Antigravity CLI | Флагманская модель с высоким уровнем рассуждений для сложных задач. |
+| `carbon` / `flash` | **Gemini 4 Carbon (Medium)** | Antigravity CLI | Быстрая и сбалансированная модель для повседневных правок, тестов и скриптов. |
+| `claude` / `sonnet` | **Claude Sonnet 5.5 (Medium)** | Antigravity CLI | Альтернативный интеллектуальный движок для написания чистого кода и тестов. |
+| `opus` | **Claude Opus 5.5 (Medium)** | Antigravity CLI | Модель повышенной мощности от Anthropic для глубокого анализа архитектуры. |
+| `flash-lite` | **Gemini 4 Carbon (Low)** | Antigravity CLI | Режим экономии квот и быстрых точечных ответов. |
 | `ide-pro` | **Antigravity IDE (Gemini Pro)** | IDE Bridge | Мост к открытому графическому окну IDE (если редактор запущен). |
 | `local-qwen` | **Ollama Local (Qwen 2.5)** | Ollama | Полностью локальный режим без использования внешних облачных API. |
+
+> 💡 **Автоматическое обнаружение (`agy models`):** при запуске и по команде `/model refresh` (или кнопке «🔄 Обновить список моделей») контроллер автоматически подтягивает все доступные в `agy CLI` модели (например, `gemini-4-neon-xhigh`, `gemini-4-hydrogen-high`, `claude-opus-5-5-high` и др.). Переключаться можно как по точному ID, так и по свободному имени (например, `/model orchestrator neon` или `/model neon xhigh`).
 
 ---
 
@@ -170,8 +174,8 @@ new file mode 100644
 
 ### Шаг 3. Клонирование и настройка
 ```bash
-git clone https://github.com/your-username/AgentManager.git
-cd AgentManager
+git clone https://github.com/iksjoker/agentmanager.git
+cd agentmanager
 cp .env.example .env
 ```
 

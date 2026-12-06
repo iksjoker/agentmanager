@@ -4,12 +4,12 @@ After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=/home/xyron/Projects/AgentManager
-EnvironmentFile=/home/xyron/Projects/AgentManager/.env
-ExecStart=/home/xyron/Projects/AgentManager/agent-controller
+WorkingDirectory=%h/Projects/agentmanager
+EnvironmentFile=%h/Projects/agentmanager/.env
+ExecStart=%h/Projects/agentmanager/agent-controller
 Restart=always
 RestartSec=5
-Environment=PATH=/usr/local/bin:/usr/bin:/bin:/home/xyron/.local/bin:/home/xyron/.gemini/antigravity/bin
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:%h/.local/bin:%h/.gemini/antigravity/bin
 
 [Install]
 WantedBy=default.target

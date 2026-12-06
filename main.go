@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -90,6 +91,75 @@ func resolveAgyBin() string {
 	return "agy"
 }
 
+// AgyModelInfo описывает модель, полученную из `agy models`.
+type AgyModelInfo struct {
+	ID   string
+	Name string
+}
+
+// parseAgyModelsOutput парсит вывод `agy models` в список ID и отображаемых имен.
+func parseAgyModelsOutput(raw string) []AgyModelInfo {
+	clean := stripANSI(raw)
+	clean = strings.ReplaceAll(clean, "\r\n", "\n")
+	clean = strings.ReplaceAll(clean, "\r", "\n")
+
+	var result []AgyModelInfo
+	seen := make(map[string]bool)
+
+	for _, line := range strings.Split(clean, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var id, name string
+		if strings.Contains(line, "\t") {
+			parts := strings.SplitN(line, "\t", 2)
+			id = strings.TrimSpace(parts[0])
+			name = strings.TrimSpace(parts[1])
+		} else {
+			fields := strings.Fields(line)
+			if len(fields) == 0 {
+				continue
+			}
+			id = fields[0]
+			if len(fields) > 1 {
+				name = strings.Join(fields[1:], " ")
+			} else {
+				name = id
+			}
+		}
+		if id == "" || seen[id] {
+			continue
+		}
+		if name == "" {
+			name = id
+		}
+		seen[id] = true
+		result = append(result, AgyModelInfo{ID: id, Name: name})
+	}
+	return result
+}
+
+func fetchAgyModels(agyBin string) ([]AgyModelInfo, error) {
+	if strings.TrimSpace(agyBin) == "" {
+		agyBin = resolveAgyBin()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, agyBin, "models")
+	// Используем cmd.Output(), чтобы игнорировать интерактивный спиннер в stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("ошибка выполнения %s models: %w", agyBin, err)
+	}
+	models := parseAgyModelsOutput(string(out))
+	if len(models) == 0 {
+		return nil, fmt.Errorf("%s models вернул пустой список", agyBin)
+	}
+	return models, nil
+}
+
 func defaultModels(defaultBin string) map[string]ModelConfig {
 	agentAPIBin := resolveAgentAPIBin()
 	agyBin := resolveAgyBin()
@@ -98,34 +168,48 @@ func defaultModels(defaultBin string) map[string]ModelConfig {
 	}
 
 	return map[string]ModelConfig{
-		"flash": {
-			ID:        "flash",
-			Name:      "Gemini 3.8 Flash (Medium) — agy CLI",
+		"orchestrator-neon": {
+			ID:        "orchestrator-neon",
+			Name:      "Orchestrator (Neon) — agy CLI",
 			Provider:  "agy",
 			Command:   agyBin,
-			Args:      []string{"--dangerously-skip-permissions", "--model", "gemini-3.8-flash-medium", "--output-format", "stream-json"},
+			Args:      []string{"--dangerously-skip-permissions", "--model", "gemini-pro-orchestrator-neon", "--output-format", "stream-json"},
 			IsDefault: true,
 		},
-		"pro": {
-			ID:       "pro",
-			Name:     "Gemini 4 Argon High — agy CLI",
+		"neon": {
+			ID:       "neon",
+			Name:     "Gemini 4 Neon (High) — agy CLI",
 			Provider: "agy",
 			Command:  agyBin,
-			Args:     []string{"--dangerously-skip-permissions", "--model", "gemini-4-argon-high", "--output-format", "stream-json"},
+			Args:     []string{"--dangerously-skip-permissions", "--model", "gemini-4-neon-high", "--output-format", "stream-json"},
+		},
+		"carbon": {
+			ID:       "carbon",
+			Name:     "Gemini 4 Carbon (Medium) — agy CLI",
+			Provider: "agy",
+			Command:  agyBin,
+			Args:     []string{"--dangerously-skip-permissions", "--model", "gemini-4-carbon-medium", "--output-format", "stream-json"},
 		},
 		"claude": {
 			ID:       "claude",
-			Name:     "Claude Sonnet 5.5 — agy CLI",
+			Name:     "Claude Sonnet 5.5 (Medium) — agy CLI",
 			Provider: "agy",
 			Command:  agyBin,
 			Args:     []string{"--dangerously-skip-permissions", "--model", "claude-sonnet-5-5-medium", "--output-format", "stream-json"},
 		},
-		"flash-lite": {
-			ID:       "flash-lite",
-			Name:     "Gemini 3.8 Flash Low — agy CLI",
+		"opus": {
+			ID:       "opus",
+			Name:     "Claude Opus 5.5 (Medium) — agy CLI",
 			Provider: "agy",
 			Command:  agyBin,
-			Args:     []string{"--dangerously-skip-permissions", "--model", "gemini-3.8-flash-low", "--output-format", "stream-json"},
+			Args:     []string{"--dangerously-skip-permissions", "--model", "claude-opus-5-5-medium", "--output-format", "stream-json"},
+		},
+		"flash-lite": {
+			ID:       "flash-lite",
+			Name:     "Gemini 4 Carbon (Low) — agy CLI",
+			Provider: "agy",
+			Command:  agyBin,
+			Args:     []string{"--dangerously-skip-permissions", "--model", "gemini-4-carbon-low", "--output-format", "stream-json"},
 		},
 		"ide-pro": {
 			ID:       "ide-pro",
@@ -658,6 +742,7 @@ func sendMediaFile(bot *tgbotapi.BotAPI, chatID int64, filePath string, caption 
 type AgentManager struct {
 	workDir        string
 	brainDir       string
+	agyBin         string
 	models         map[string]ModelConfig
 	currentModel   ModelConfig
 	conversationID string
@@ -838,20 +923,59 @@ func (m *AgentManager) ResolveFilePath(reqPath string) string {
 	return found
 }
 
+func extractModelArg(cfg ModelConfig) string {
+	for i := 0; i < len(cfg.Args)-1; i++ {
+		if cfg.Args[i] == "--model" {
+			return cfg.Args[i+1]
+		}
+	}
+	return ""
+}
+
 func NewAgentManager(workDir string, models map[string]ModelConfig, onOutput func(string), onHTML func(string), onExit func(error)) *AgentManager {
-	defaultModel := models["pro"]
+	var defaultModel ModelConfig
+	foundDefault := false
 	for _, m := range models {
 		if m.IsDefault {
+			defaultModel = m
+			foundDefault = true
+			break
+		}
+	}
+	if !foundDefault {
+		for _, fallbackKey := range []string{"orchestrator-neon", "neon", "pro"} {
+			if m, ok := models[fallbackKey]; ok {
+				defaultModel = m
+				foundDefault = true
+				break
+			}
+		}
+	}
+	if !foundDefault {
+		for _, m := range models {
 			defaultModel = m
 			break
 		}
 	}
+
+	agyBin := ""
+	for _, m := range models {
+		if m.Provider == "agy" && strings.TrimSpace(m.Command) != "" {
+			agyBin = m.Command
+			break
+		}
+	}
+	if agyBin == "" {
+		agyBin = resolveAgyBin()
+	}
+
 	home, _ := os.UserHomeDir()
 	brainDir := filepath.Join(home, ".gemini", "antigravity", "brain")
 
 	return &AgentManager{
 		workDir:        workDir,
 		brainDir:       brainDir,
+		agyBin:         agyBin,
 		models:         models,
 		currentModel:   defaultModel,
 		lastStepIndex:  -1,
@@ -860,6 +984,207 @@ func NewAgentManager(workDir string, models map[string]ModelConfig, onOutput fun
 		onHTML:         onHTML,
 		onExit:         onExit,
 	}
+}
+
+// ModelsSnapshot возвращает потокобезопасную копию карты моделей.
+func (m *AgentManager) ModelsSnapshot() map[string]ModelConfig {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	snap := make(map[string]ModelConfig, len(m.models))
+	for k, v := range m.models {
+		snap[k] = v
+	}
+	return snap
+}
+
+// MergeAgyModels добавляет обнаруженные модели agy в каталог и проверяет актуальность текущей модели.
+func (m *AgentManager) MergeAgyModels(discovered []AgyModelInfo) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.models == nil {
+		m.models = make(map[string]ModelConfig)
+	}
+	agyBin := m.agyBin
+	if agyBin == "" {
+		agyBin = resolveAgyBin()
+	}
+
+	validIDs := make(map[string]bool, len(discovered))
+	added := 0
+	for _, info := range discovered {
+		if info.ID == "" {
+			continue
+		}
+		validIDs[info.ID] = true
+		if _, exists := m.models[info.ID]; !exists {
+			displayName := info.Name
+			if displayName == "" {
+				displayName = info.ID
+			}
+			m.models[info.ID] = ModelConfig{
+				ID:       info.ID,
+				Name:     displayName + " — agy CLI",
+				Provider: "agy",
+				Command:  agyBin,
+				Args:     []string{"--dangerously-skip-permissions", "--model", info.ID, "--output-format", "stream-json"},
+			}
+			added++
+		}
+	}
+
+	if len(validIDs) > 0 && m.currentModel.Provider == "agy" {
+		currArg := extractModelArg(m.currentModel)
+		if currArg != "" && !validIDs[currArg] {
+			if fallback, ok := m.models["orchestrator-neon"]; ok && validIDs[extractModelArg(fallback)] {
+				m.currentModel = fallback
+			} else if len(discovered) > 0 {
+				if first, ok := m.models[discovered[0].ID]; ok {
+					m.currentModel = first
+				}
+			}
+		}
+	}
+
+	return added
+}
+
+// RefreshAgyModels запрашивает актуальный список моделей через `agy models` и обновляет реестр.
+func (m *AgentManager) RefreshAgyModels() ([]AgyModelInfo, error) {
+	m.mu.Lock()
+	agyBin := m.agyBin
+	m.mu.Unlock()
+
+	list, err := fetchAgyModels(agyBin)
+	if err != nil {
+		return nil, err
+	}
+	m.MergeAgyModels(list)
+	return list, nil
+}
+
+func tokenizeModelText(s string) []string {
+	s = strings.ToLower(s)
+	s = strings.ReplaceAll(s, "orchestartor", "orchestrator")
+	replacer := strings.NewReplacer(
+		"(", " ", ")", " ",
+		"—", " ", "-", " ", "_", " ",
+		".", " ", "/", " ", ":", " ",
+	)
+	s = replacer.Replace(s)
+	return strings.Fields(s)
+}
+
+// ResolveModel сопоставляет пользовательский ввод с ключом модели в m.models.
+func (m *AgentManager) ResolveModel(input string) string {
+	rawTrimmed := strings.TrimSpace(input)
+	rawLower := strings.ToLower(rawTrimmed)
+	rawLower = strings.TrimPrefix(rawLower, "/models")
+	rawLower = strings.TrimPrefix(rawLower, "/model")
+	rawLower = strings.TrimSpace(rawLower)
+	rawLower = strings.ReplaceAll(rawLower, "orchestartor", "orchestrator")
+	normHyphen := strings.Join(strings.Fields(rawLower), "-")
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	// 1. Прямое совпадение по ключу
+	if _, ok := m.models[rawLower]; ok {
+		return rawLower
+	}
+	if _, ok := m.models[normHyphen]; ok {
+		return normHyphen
+	}
+
+	// 2. Разрешение через таблицу алиасов
+	aliased := resolveModelAlias(input)
+	if _, ok := m.models[aliased]; ok {
+		return aliased
+	}
+
+	// 3. Точное совпадение с флагом --model или отображаемым именем
+	cleanInputTokens := strings.Join(tokenizeModelText(rawLower), " ")
+	for key, cfg := range m.models {
+		modelArg := strings.ToLower(extractModelArg(cfg))
+		if modelArg != "" && (modelArg == rawLower || modelArg == normHyphen) {
+			return key
+		}
+		shortName := strings.TrimSuffix(cfg.Name, " — agy CLI")
+		if strings.Join(tokenizeModelText(shortName), " ") == cleanInputTokens && cleanInputTokens != "" {
+			return key
+		}
+	}
+
+	// 4. Поиск по подмножеству токенов (устойчивый к перестановкам и опечаткам)
+	queryTokens := tokenizeModelText(rawLower)
+	if len(queryTokens) > 0 {
+		type candidateMatch struct {
+			key       string
+			isCurated bool
+			tokenDiff int
+			nameLen   int
+		}
+		var best *candidateMatch
+		for key, cfg := range m.models {
+			modelArg := extractModelArg(cfg)
+			candStr := key + " " + strings.TrimSuffix(cfg.Name, " — agy CLI") + " " + modelArg
+			candTokens := tokenizeModelText(candStr)
+			candSet := make(map[string]bool, len(candTokens))
+			for _, ct := range candTokens {
+				candSet[ct] = true
+			}
+
+			allFound := true
+			for _, qt := range queryTokens {
+				if !candSet[qt] {
+					allFound = false
+					break
+				}
+			}
+			if !allFound {
+				continue
+			}
+
+			isCurated := key != modelArg
+			diff := len(candSet) - len(queryTokens)
+			if diff < 0 {
+				diff = 0
+			}
+			cand := candidateMatch{
+				key:       key,
+				isCurated: isCurated,
+				tokenDiff: diff,
+				nameLen:   len(cfg.Name),
+			}
+			if best == nil {
+				c := cand
+				best = &c
+			} else if cand.isCurated != best.isCurated {
+				if cand.isCurated {
+					c := cand
+					best = &c
+				}
+			} else if cand.tokenDiff != best.tokenDiff {
+				if cand.tokenDiff < best.tokenDiff {
+					c := cand
+					best = &c
+				}
+			} else if cand.nameLen != best.nameLen {
+				if cand.nameLen < best.nameLen {
+					c := cand
+					best = &c
+				}
+			} else if cand.key < best.key {
+				c := cand
+				best = &c
+			}
+		}
+		if best != nil {
+			return best.key
+		}
+	}
+
+	return aliased
 }
 
 // AttachConversation подключает менеджер к существующему диалогу Antigravity и запускает слежение за его логом.
@@ -1275,6 +1600,8 @@ func (m *AgentManager) runAgyPrompt(prompt string) error {
 
 	reader := bufio.NewReader(stdout)
 	var finalResponse string
+	var rawNoise string
+	var resultErr string
 
 	for {
 		line, err := reader.ReadBytes('\n')
@@ -1298,6 +1625,7 @@ func (m *AgentManager) runAgyPrompt(prompt string) error {
 					ConversationID string `json:"conversation_id"`
 					Status         string `json:"status"`
 					Response       string `json:"response"`
+					Error          string `json:"error"`
 				} `json:"result"`
 			}
 
@@ -1346,6 +1674,13 @@ func (m *AgentManager) runAgyPrompt(prompt string) error {
 						m.conversationID = ev.Result.ConversationID
 						m.mu.Unlock()
 					}
+					if ev.Result.Status == "ERROR" || ev.Result.Error != "" {
+						if ev.Result.Error != "" {
+							resultErr = strings.TrimSpace(ev.Result.Error)
+						} else {
+							resultErr = "agy завершил запрос со статусом ERROR"
+						}
+					}
 					if ev.Result.Response != "" {
 						finalResponse = strings.TrimSpace(ev.Result.Response)
 					}
@@ -1353,7 +1688,7 @@ func (m *AgentManager) runAgyPrompt(prompt string) error {
 			} else {
 				txt := strings.TrimSpace(stripANSI(string(line)))
 				if txt != "" && !strings.HasPrefix(txt, "jetski:") {
-					finalResponse += txt + "\n"
+					rawNoise += txt + "\n"
 				}
 			}
 		}
@@ -1369,6 +1704,17 @@ func (m *AgentManager) runAgyPrompt(prompt string) error {
 	m.cmd = nil
 	m.isRunning = false
 	m.mu.Unlock()
+
+	if resultErr != "" {
+		return fmt.Errorf("agy вернул ошибку: %s", strings.TrimSpace(resultErr))
+	}
+
+	if strings.TrimSpace(finalResponse) == "" && strings.TrimSpace(rawNoise) != "" {
+		if waitErr != nil {
+			return fmt.Errorf("agy завершился с ошибкой (%v): %s", waitErr, strings.TrimSpace(rawNoise))
+		}
+		finalResponse = strings.TrimSpace(rawNoise)
+	}
 
 	if strings.TrimSpace(finalResponse) != "" {
 		if m.onHTML != nil {
@@ -1775,56 +2121,62 @@ func resolveModelAlias(input string) string {
 	raw = strings.TrimPrefix(raw, "/models")
 	raw = strings.TrimPrefix(raw, "/model")
 	raw = strings.TrimSpace(raw)
-	raw = strings.TrimPrefix(raw, "gemini-")
-	raw = strings.TrimPrefix(raw, "gemini ")
-	raw = strings.ReplaceAll(raw, " ", "-")
+	raw = strings.ReplaceAll(raw, "orchestartor", "orchestrator")
+	orig := strings.Join(strings.Fields(raw), "-")
 
-	switch raw {
-	case "flash", "fast", "3.8", "3.8-flash", "3.6", "3.6-flash", "flash-medium", "flash-madium", "gemini-flash":
-		return "flash"
-	case "pro", "pro-exp", "exp", "2.5-pro", "pro-api", "argon", "gemini-4":
-		return "pro"
-	case "claude", "sonnet", "claude-sonnet", "sonnet-5.5", "claude-3.5":
+	switch orig {
+	case "orchestrator-neon", "orch-neon", "gemini-pro-orchestrator-neon", "pro-orchestrator-neon", "orchestrator-(neon)":
+		return "orchestrator-neon"
+	case "orchestrator", "orchestrator-carbon", "orch", "gemini-pro-orchestrator", "orchestrator-(carbon)":
+		return "gemini-pro-orchestrator"
+	case "orchestrator-argon", "orch-argon", "gemini-pro-orchestrator-argon", "orchestrator-(argon)":
+		return "gemini-pro-orchestrator-argon"
+	case "neon", "neon-high", "pro", "pro-exp", "exp", "2.5-pro", "pro-api", "gemini-pro-api", "argon", "gemini-4", "gemini-4-neon-high", "cli-pro", "clipro", "agy-pro":
+		return "neon"
+	case "carbon", "carbon-medium", "flash", "fast", "3.8", "3.8-flash", "gemini-3.8-flash", "3.6", "3.6-flash", "gemini-3.6-flash", "flash-medium", "flash-madium", "gemini-flash", "gemini-4-carbon-medium", "cli-flash", "cliflash", "agy-flash":
+		return "carbon"
+	case "claude", "sonnet", "claude-sonnet", "sonnet-5.5", "claude-3.5", "claude-sonnet-5-5-medium":
 		return "claude"
-	case "flash-lite", "lite", "flashlite", "gemini-flash-lite":
+	case "opus", "claude-opus", "opus-5.5", "claude-opus-5-5-medium":
+		return "opus"
+	case "flash-lite", "lite", "flashlite", "gemini-flash-lite", "carbon-low", "gemini-4-carbon-low":
 		return "flash-lite"
 	case "ide", "ide-pro", "agentapi", "antigravity":
 		return "ide-pro"
-	case "cli-flash", "cliflash", "agy-flash":
-		return "cli-flash"
-	case "cli-pro", "clipro", "agy-pro":
-		return "cli-pro"
 	case "gemini", "gemini-pro", "geminicli", "":
 		return "gemini-pro"
 	case "qwen", "local", "ollama", "local-qwen", "qwen2.5":
 		return "local-qwen"
 	default:
-		return raw
+		return orig
 	}
 }
 
 func buildModelKeyboard(models map[string]ModelConfig, currentID string) tgbotapi.InlineKeyboardMarkup {
 	var rows [][]tgbotapi.InlineKeyboardButton
 
-	// 1. Автономные agy CLI модели (без GUI)
+	curatedAgy := []struct {
+		id    string
+		label string
+	}{
+		{"orchestrator-neon", "🧠 Orchestrator Neon"},
+		{"neon", "✨ Neon High"},
+		{"carbon", "⚡ Carbon Med"},
+		{"claude", "🎭 Claude Sonnet"},
+		{"opus", "👑 Claude Opus"},
+		{"flash-lite", "🪶 Carbon Low"},
+	}
+
+	curatedSet := make(map[string]bool)
 	var agyButtons []tgbotapi.InlineKeyboardButton
-	for _, id := range []string{"flash", "pro", "claude", "flash-lite"} {
-		if _, ok := models[id]; ok {
-			label := id
-			switch id {
-			case "flash":
-				label = "⚡ Flash 3.8"
-			case "pro":
-				label = "🧠 Argon Pro"
-			case "claude":
-				label = "🎭 Claude 3.5"
-			case "flash-lite":
-				label = "🪶 Flash Lite"
-			}
-			if id == currentID {
+	for _, item := range curatedAgy {
+		curatedSet[item.id] = true
+		if _, ok := models[item.id]; ok {
+			label := item.label
+			if item.id == currentID {
 				label = "✅ " + label
 			}
-			agyButtons = append(agyButtons, tgbotapi.NewInlineKeyboardButtonData(label, "model:"+id))
+			agyButtons = append(agyButtons, tgbotapi.NewInlineKeyboardButtonData(label, "model:"+item.id))
 		}
 	}
 	for i := 0; i < len(agyButtons); i += 2 {
@@ -1835,9 +2187,10 @@ func buildModelKeyboard(models map[string]ModelConfig, currentID string) tgbotap
 		rows = append(rows, agyButtons[i:end])
 	}
 
-	// 2. Дополнительные мосты и офлайн
+	// Дополнительные мосты и офлайн
 	var extraRow []tgbotapi.InlineKeyboardButton
 	for _, id := range []string{"ide-pro", "local-qwen"} {
+		curatedSet[id] = true
 		if _, ok := models[id]; ok {
 			label := id
 			switch id {
@@ -1856,6 +2209,24 @@ func buildModelKeyboard(models map[string]ModelConfig, currentID string) tgbotap
 		rows = append(rows, extraRow)
 	}
 
+	// Если активна динамическая модель из `agy models`, показываем ее кнопкой
+	if currentID != "" && !curatedSet[currentID] && len(currentID) <= 58 {
+		shortLabel := currentID
+		if cfg, ok := models[currentID]; ok {
+			shortLabel = strings.TrimSuffix(cfg.Name, " — agy CLI")
+		}
+		if len([]rune(shortLabel)) > 28 {
+			shortLabel = string([]rune(shortLabel)[:25]) + "..."
+		}
+		rows = append(rows, []tgbotapi.InlineKeyboardButton{
+			tgbotapi.NewInlineKeyboardButtonData("✅ "+shortLabel, "model:"+currentID),
+		})
+	}
+
+	rows = append(rows, []tgbotapi.InlineKeyboardButton{
+		tgbotapi.NewInlineKeyboardButtonData("🔄 Обновить список моделей", "model:__refresh__"),
+	})
+
 	return tgbotapi.NewInlineKeyboardMarkup(rows...)
 }
 
@@ -1872,16 +2243,56 @@ func renderModelMenu(models map[string]ModelConfig, currentID string) (string, t
 		html.EscapeString(currName), html.EscapeString(currentID)))
 
 	sb.WriteString("<b>🚀 Автономный режим agy CLI (без запуска Antigravity GUI):</b>\n")
-	sb.WriteString("• <code>/model flash</code> — ⚡ <b>Gemini 3.8 Flash (Medium)</b> (быстрый, основной)\n")
-	sb.WriteString("• <code>/model pro</code> — 🧠 <b>Gemini 4 Argon / Pro</b> (глубокий анализ, архитектура)\n")
-	sb.WriteString("• <code>/model claude</code> — 🎭 <b>Claude Sonnet 5.5</b> (качество кода)\n")
-	sb.WriteString("• <code>/model flash-lite</code> — 🪶 <b>Flash Lite</b> (экономный расход)\n\n")
+	sb.WriteString("• <code>/model orchestrator-neon</code> — 🧠 <b>Orchestrator (Neon)</b> (по умолчанию)\n")
+	sb.WriteString("• <code>/model neon</code> — ✨ <b>Gemini 4 Neon (High)</b> (флагманская модель)\n")
+	sb.WriteString("• <code>/model carbon</code> — ⚡ <b>Gemini 4 Carbon (Medium)</b> (быстрая, сбалансированная)\n")
+	sb.WriteString("• <code>/model claude</code> — 🎭 <b>Claude Sonnet 5.5 (Medium)</b> (код и тесты)\n")
+	sb.WriteString("• <code>/model opus</code> — 👑 <b>Claude Opus 5.5 (Medium)</b> (глубокий анализ)\n")
+	sb.WriteString("• <code>/model flash-lite</code> — 🪶 <b>Gemini 4 Carbon (Low)</b> (экономный расход)\n\n")
 
 	sb.WriteString("<b>💻 Альтернативные режимы:</b>\n")
 	sb.WriteString("• <code>/model ide-pro</code> — <i>мост к открытому Antigravity IDE</i>\n")
 	sb.WriteString("• <code>/model local-qwen</code> — <i>Ollama Qwen 2.5 Coder (офлайн)</i>\n\n")
 
-	sb.WriteString("<i>💡 Выберите модель кнопкой ниже или введите команду <code>/model &lt;имя&gt;</code>:</i>")
+	curatedKeys := map[string]bool{
+		"orchestrator-neon": true,
+		"neon":              true,
+		"carbon":            true,
+		"claude":            true,
+		"opus":              true,
+		"flash-lite":        true,
+		"ide-pro":           true,
+		"local-qwen":        true,
+	}
+
+	var extraIDs []string
+	for k, cfg := range models {
+		if !curatedKeys[k] && cfg.Provider == "agy" {
+			extraIDs = append(extraIDs, k)
+		}
+	}
+	sort.Strings(extraIDs)
+
+	if len(extraIDs) > 0 {
+		sb.WriteString(fmt.Sprintf("<b>📋 Все модели agy CLI (%d):</b>\n", len(extraIDs)))
+		shown := 0
+		for i, id := range extraIDs {
+			entry := "<code>" + html.EscapeString(id) + "</code>"
+			sep := ""
+			if i > 0 {
+				sep = ", "
+			}
+			if len([]rune(sb.String()))+len([]rune(sep+entry)) > 3650 {
+				sb.WriteString(fmt.Sprintf(" и еще %d...", len(extraIDs)-shown))
+				break
+			}
+			sb.WriteString(sep + entry)
+			shown++
+		}
+		sb.WriteString("\n\n")
+	}
+
+	sb.WriteString("<i>💡 Выберите модель кнопкой ниже или введите <code>/model &lt;имя&gt;</code> (также <code>/model refresh</code> для обновления).</i>")
 
 	kb := buildModelKeyboard(models, currentID)
 	return sb.String(), kb
@@ -1969,6 +2380,21 @@ func main() {
 		}
 	})
 
+	if discovered, err := manager.RefreshAgyModels(); err != nil {
+		log.Printf("Не удалось загрузить список моделей через agy models (используются встроенные пресеты): %v", err)
+	} else {
+		log.Printf("Загружено %d моделей из agy CLI; активная модель: %s", len(discovered), manager.CurrentModel().ID)
+	}
+
+	if defModel := strings.TrimSpace(os.Getenv("DEFAULT_MODEL")); defModel != "" {
+		targetID := manager.ResolveModel(defModel)
+		if info, err := manager.SwitchModel(targetID); err != nil {
+			log.Printf("Предупреждение: DEFAULT_MODEL=%q (%s) не найден: %v", defModel, targetID, err)
+		} else {
+			log.Printf("Установлена модель из DEFAULT_MODEL: %s (%s)", info.Name, info.ID)
+		}
+	}
+
 	if os.Getenv("AUTO_START") != "false" {
 		if err := manager.Start(); err != nil {
 			log.Printf("Предупреждение при автозапуске агента: %v", err)
@@ -2013,8 +2439,27 @@ func main() {
 			}
 
 			if strings.HasPrefix(cq.Data, "model:") {
-				targetID := strings.TrimPrefix(cq.Data, "model:")
-				targetID = resolveModelAlias(targetID)
+				rawTarget := strings.TrimPrefix(cq.Data, "model:")
+				if rawTarget == "__refresh__" {
+					discovered, err := manager.RefreshAgyModels()
+					if err != nil {
+						cb := tgbotapi.NewCallback(cq.ID, "⚠️ Не удалось обновить список")
+						_, _ = bot.Request(cb)
+					} else {
+						cb := tgbotapi.NewCallback(cq.ID, fmt.Sprintf("🔄 Обновлено моделей: %d", len(discovered)))
+						_, _ = bot.Request(cb)
+					}
+					if cq.Message != nil {
+						currID := manager.CurrentModel().ID
+						menuText, kb := renderModelMenu(manager.ModelsSnapshot(), currID)
+						edit := tgbotapi.NewEditMessageTextAndMarkup(cq.Message.Chat.ID, cq.Message.MessageID, menuText, kb)
+						edit.ParseMode = tgbotapi.ModeHTML
+						_, _ = bot.Send(edit)
+					}
+					continue
+				}
+
+				targetID := manager.ResolveModel(rawTarget)
 
 				manager.mu.Lock()
 				currID := manager.currentModel.ID
@@ -2035,7 +2480,7 @@ func main() {
 					_, _ = bot.Request(cb)
 
 					if cq.Message != nil {
-						menuText, kb := renderModelMenu(models, info.ID)
+						menuText, kb := renderModelMenu(manager.ModelsSnapshot(), info.ID)
 						edit := tgbotapi.NewEditMessageTextAndMarkup(cq.Message.Chat.ID, cq.Message.MessageID, menuText, kb)
 						edit.ParseMode = tgbotapi.ModeHTML
 						_, _ = bot.Send(edit)
@@ -2148,7 +2593,7 @@ func main() {
 				"• <code>/mode</code> или <code>/verbose</code> — переключить режим вывода (Компактный live-статус / Подробный)\n" +
 				"• <code>/new</code> — начать новый диалог с чистого листа\n" +
 				"• <code>/model</code> или <code>/models</code> — интерактивное меню с кнопками для выбора модели\n" +
-				"• <code>/model &lt;id&gt;</code> — переключить модель по имени/алиасу (например, <code>/model flash</code>)\n" +
+				"• <code>/model &lt;id&gt;</code> — переключить модель по имени/алиасу (например, <code>/model orchestrator-neon</code>)\n" +
 				"• <code>/sessions</code> — список последних диалогов Antigravity на ПК\n" +
 				"• <code>/attach [id|latest]</code> — подключиться к сессии (без аргументов — к последней активной в IDE)\n" +
 				"• <code>/status</code> — статус процесса, активной сессии, RAM и <code>git status</code>\n" +
@@ -2228,7 +2673,7 @@ func main() {
 			currID := manager.currentModel.ID
 			manager.mu.Unlock()
 
-			menuText, kb := renderModelMenu(models, currID)
+			menuText, kb := renderModelMenu(manager.ModelsSnapshot(), currID)
 			msg := tgbotapi.NewMessage(chatID, menuText)
 			msg.ParseMode = tgbotapi.ModeHTML
 			msg.ReplyMarkup = kb
@@ -2237,9 +2682,24 @@ func main() {
 		case strings.HasPrefix(text, "/model ") || strings.HasPrefix(text, "/models "):
 			parts := strings.Fields(text)
 			rawTarget := strings.Join(parts[1:], " ")
-			targetID := resolveModelAlias(rawTarget)
+			if strings.EqualFold(strings.TrimSpace(rawTarget), "refresh") || strings.EqualFold(strings.TrimSpace(rawTarget), "обновить") {
+				discovered, err := manager.RefreshAgyModels()
+				if err != nil {
+					sendHTML(bot, chatID, "⚠️ <b>Не удалось обновить список моделей:</b> "+html.EscapeString(err.Error()))
+				} else {
+					sendHTML(bot, chatID, fmt.Sprintf("🔄 <b>Список моделей agy CLI обновлен!</b> Доступно моделей: <b>%d</b>.\nИспользуйте <code>/model</code> для просмотра и выбора.", len(discovered)))
+				}
+				continue
+			}
 
+			targetID := manager.ResolveModel(rawTarget)
 			info, err := manager.SwitchModel(targetID)
+			if err != nil {
+				if _, refErr := manager.RefreshAgyModels(); refErr == nil {
+					targetID = manager.ResolveModel(rawTarget)
+					info, err = manager.SwitchModel(targetID)
+				}
+			}
 			if err != nil {
 				sendHTML(bot, chatID, fmt.Sprintf("❌ <b>Неизвестная модель:</b> <code>%s</code>\n\nИспользуйте <code>/model</code> для выбора из интерактивного списка.",
 					html.EscapeString(rawTarget)))
