@@ -1,0 +1,19 @@
+services:
+  agentmanager:
+    build: .
+    container_name: agentmanager
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      AGENT_WORKSPACE: /workspace
+    volumes:
+      - ${HOST_WORKSPACE:-./workspace}:/workspace
+      # Persist agy CLI OAuth/session data (or replace `agy_auth` with `~/.gemini:/root/.gemini` to reuse host auth)
+      - agy_auth:/root/.gemini
+      # Optional: mount Git config & SSH keys for push/deploy inside the container
+      # - ~/.gitconfig:/root/.gitconfig:ro
+      # - ~/.ssh:/root/.ssh:ro
+
+volumes:
+  agy_auth:

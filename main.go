@@ -2320,6 +2320,16 @@ func loadDotEnv(path string) {
 	}
 }
 
+func isRunningInContainer() bool {
+	if strings.TrimSpace(os.Getenv("CONTAINER")) != "" {
+		return true
+	}
+	if _, err := os.Stat("/.dockerenv"); err == nil {
+		return true
+	}
+	return false
+}
+
 func main() {
 	loadDotEnv(".env")
 	botToken := strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN"))
@@ -2737,12 +2747,21 @@ func main() {
 			sendHTML(bot, chatID, "🛑 <b>Агент остановлен / слежение отключено.</b>\n<i>Любое следующее сообщение автоматически запустит агента заново.</i>")
 
 		case text == "/restart":
-			sendHTML(bot, chatID, "🔄 <b>Перезапуск службы контроллера...</b>\nБот перезапустится и применит обновления через 2 секунды.")
-			go func() {
-				time.Sleep(1500 * time.Millisecond)
-				cmd := exec.Command("systemctl", "--user", "restart", "agent-tg.service")
-				_ = cmd.Run()
-			}()
+			if isRunningInContainer() {
+				sendHTML(bot, chatID, "🔄 <b>Перезапуск контейнера контроллера...</b>\nПроцесс завершится и автоматически поднимется снова (Docker restart policy).")
+				go func() {
+					time.Sleep(1500 * time.Millisecond)
+					_ = manager.Stop()
+					os.Exit(0)
+				}()
+			} else {
+				sendHTML(bot, chatID, "🔄 <b>Перезапуск службы контроллера...</b>\nБот перезапустится и применит обновления через 2 секунды.")
+				go func() {
+					time.Sleep(1500 * time.Millisecond)
+					cmd := exec.Command("systemctl", "--user", "restart", "agent-tg.service")
+					_ = cmd.Run()
+				}()
+			}
 
 		case text == "/start":
 			if err := manager.Start(); err != nil {

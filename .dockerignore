@@ -1,0 +1,11 @@
+.git
+.env
+.env.*
+!.env.example
+agent-controller
+agent-controller.exe
+agent-manager
+*.exe
+*.log
+README.md
+workspace/

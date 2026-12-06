@@ -16,6 +16,7 @@
 [Commands](#-telegram-command-reference) •
 [Models](#-supported-models-model) •
 [Quick Start](#-quick-start) •
+[Docker](#-docker-deployment) •
 [Autostart](#-autostart-setup) •
 [Security](#-security-and-network-model) •
 [FAQ](#-faq-and-troubleshooting)
@@ -219,6 +220,50 @@ go build -o agent-controller.exe .
 ```
 
 > **Authorization**: Send `/start` to your bot in Telegram. The controller locks onto your `Chat ID` and ignores messages from all other users.
+
+---
+
+## 🐳 Docker Deployment
+
+Running AgentManager in Docker lets you spin it up with just `.env` and `docker compose up -d`, while also acting as a **security sandbox**: even with `--dangerously-skip-permissions`, the agent can only access the project directory mounted at `/workspace` instead of your entire host filesystem.
+
+### 1. Configure `.env`
+```bash
+git clone https://github.com/iksjoker/agentmanager.git
+cd agentmanager
+cp .env.example .env
+```
+
+Set the core variables in `.env`:
+```ini
+TELEGRAM_BOT_TOKEN="123456789:AAFx..."
+ALLOWED_CHAT_ID=""
+DEFAULT_MODEL="orchestrator-neon"
+HOST_WORKSPACE="/path/to/your/project"
+```
+*(Inside the container, `docker-compose.yml` automatically sets `AGENT_WORKSPACE=/workspace`.)*
+
+### 2. Authenticate `agy` CLI (One-Time Setup)
+Because `agy` stores OAuth session credentials in `~/.gemini` rather than in environment variables, choose one of two options:
+
+- **Option A — Authenticate inside the persistent `agy_auth` volume (recommended on servers):**
+  ```bash
+  docker compose run --rm --entrypoint agy agentmanager
+  ```
+  Complete the sign-in flow once; credentials are saved in the `agy_auth` Docker volume.
+- **Option B — Reuse an already-authenticated host `~/.gemini` directory:**
+  In `docker-compose.yml`, change `agy_auth:/root/.gemini` to:
+  ```yaml
+  - ~/.gemini:/root/.gemini
+  ```
+
+### 3. Start the Container
+```bash
+docker compose up -d
+docker compose logs -f
+```
+
+> 💡 **Custom project toolchains:** The included `Dockerfile` is based on `debian:bookworm-slim` (required for `agy` glibc compatibility) and bundles `git`, `curl`, `openssh-client`, `bash`, `procps`, and `jq`. If your agent needs Node.js, Python, Go, or Rust tools inside `/workspace`, add them to `Dockerfile` and rebuild with `docker compose up -d --build`.
 
 ---
 

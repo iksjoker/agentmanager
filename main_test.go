@@ -636,5 +636,20 @@ func TestStripHTMLTags(t *testing.T) {
 	}
 }
 
+func TestIsRunningInContainer(t *testing.T) {
+	t.Setenv("CONTAINER", "docker")
+	if !isRunningInContainer() {
+		t.Fatal("expected isRunningInContainer() to return true when CONTAINER=docker")
+	}
+
+	t.Setenv("CONTAINER", "")
+	// Outside an actual /.dockerenv container, empty CONTAINER should return false
+	if _, err := os.Stat("/.dockerenv"); err != nil {
+		if isRunningInContainer() {
+			t.Fatal("expected isRunningInContainer() to return false when CONTAINER is empty outside container")
+		}
+	}
+}
+
 
 
