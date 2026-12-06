@@ -95,7 +95,7 @@ func TestAgentManagerLifecycle(t *testing.T) {
 	}
 
 	status := mgr.StatusInfo()
-	if !strings.Contains(status, "Запущен") {
+	if !strings.Contains(status, "Running") {
 		t.Fatalf("expected running status, got: %s", status)
 	}
 
@@ -312,13 +312,13 @@ exit 1
 	mu.Lock()
 	captured := outputHTML
 	mu.Unlock()
-	if strings.Contains(captured, "Ответ агента") {
+	if strings.Contains(captured, "Agent response") {
 		t.Fatalf("raw stderr leaked as normal agent response: %s", captured)
 	}
 }
 
 func TestAgyPromptWorkflow(t *testing.T) {
-	// Создаем временный скрипт-эмулятор agy для проверки NDJSON стриминга и сохранения conversation_id
+	// Create a temporary mock agy script to verify NDJSON streaming and conversation_id persistence
 	tmpDir := t.TempDir()
 	mockScript := filepath.Join(tmpDir, "mock_agy.sh")
 	scriptContent := `#!/bin/sh
@@ -387,37 +387,37 @@ func TestFormatToolAction(t *testing.T) {
 		{
 			tool:   "run_command",
 			params: map[string]any{"CommandLine": "go test -v ./..."},
-			expect: "Команда: go test -v ./...",
+			expect: "Command: go test -v ./...",
 		},
 		{
 			tool:   "read_file",
 			params: map[string]any{"Path": "/home/user/code/main.go"},
-			expect: "Чтение: main.go",
+			expect: "Read: main.go",
 		},
 		{
 			tool:   "edit_file",
 			params: map[string]any{"Path": "/var/tmp/app.py"},
-			expect: "Правка: app.py",
+			expect: "Edit: app.py",
 		},
 		{
 			tool:   "write_file",
 			params: map[string]any{"Path": "config.yaml"},
-			expect: "Запись: config.yaml",
+			expect: "Write: config.yaml",
 		},
 		{
 			tool:   "search_web",
 			params: map[string]any{"query": "golang telegram bot"},
-			expect: "Поиск: golang telegram bot",
+			expect: "Search: golang telegram bot",
 		},
 		{
 			tool:   "invoke_subagent",
 			params: map[string]any{"Role": "Frontend Architect"},
-			expect: "Субагент: Frontend Architect",
+			expect: "Subagent: Frontend Architect",
 		},
 		{
 			tool:   "custom_tool",
-			params: map[string]any{"toolSummary": "Спец действие"},
-			expect: "Спец действие",
+			params: map[string]any{"toolSummary": "Custom action"},
+			expect: "Custom action",
 		},
 		{
 			tool:   "custom_tool",
@@ -445,30 +445,30 @@ func TestLiveStatusTracker(t *testing.T) {
 
 	// Initial format
 	initial := tracker.formatText()
-	if !strings.Contains(initial, "Агент работает") || !strings.Contains(initial, "Flash 3.8") {
+	if !strings.Contains(initial, "Agent working") || !strings.Contains(initial, "Flash 3.8") {
 		t.Fatalf("unexpected initial status: %s", initial)
 	}
-	if !strings.Contains(initial, "Инициализация задачи...") {
+	if !strings.Contains(initial, "Initializing task...") {
 		t.Fatalf("expected initial task state, got: %s", initial)
 	}
 
 	// Record steps
-	tracker.RecordStep(StepUpdate{StepIndex: 1, ToolName: "read_file", Action: "Чтение: main.go"})
+	tracker.RecordStep(StepUpdate{StepIndex: 1, ToolName: "read_file", Action: "Read: main.go"})
 	text1 := tracker.formatText()
-	if !strings.Contains(text1, "Шагов: <b>1</b>") || !strings.Contains(text1, "Чтение: main.go") {
+	if !strings.Contains(text1, "Steps: <b>1</b>") || !strings.Contains(text1, "Read: main.go") {
 		t.Fatalf("step 1 not reflected: %s", text1)
 	}
 
-	tracker.RecordStep(StepUpdate{StepIndex: 2, ToolName: "edit_file", Action: "Правка: main.go"})
-	tracker.RecordStep(StepUpdate{StepIndex: 3, ToolName: "run_command", Action: "Команда: go test ./..."})
+	tracker.RecordStep(StepUpdate{StepIndex: 2, ToolName: "edit_file", Action: "Edit: main.go"})
+	tracker.RecordStep(StepUpdate{StepIndex: 3, ToolName: "run_command", Action: "Command: go test ./..."})
 	text3 := tracker.formatText()
-	if !strings.Contains(text3, "Шагов: <b>3</b>") {
+	if !strings.Contains(text3, "Steps: <b>3</b>") {
 		t.Fatalf("step 3 count mismatch: %s", text3)
 	}
-	if !strings.Contains(text3, "Команда: go test ./...") {
+	if !strings.Contains(text3, "Command: go test ./...") {
 		t.Fatalf("current action mismatch: %s", text3)
 	}
-	if !strings.Contains(text3, "Недавние действия:") || !strings.Contains(text3, "Чтение: main.go") {
+	if !strings.Contains(text3, "Recent actions:") || !strings.Contains(text3, "Read: main.go") {
 		t.Fatalf("recent actions missing: %s", text3)
 	}
 
@@ -536,16 +536,16 @@ echo '{"event":"result","result":{"conversation_id":"compact-conv-1","status":"S
 	if len(stepUpdates) != 2 {
 		t.Fatalf("expected 2 step updates, got %d", len(stepUpdates))
 	}
-	if stepUpdates[0].Action != "Команда: echo 1" {
+	if stepUpdates[0].Action != "Command: echo 1" {
 		t.Fatalf("unexpected step 1 action: %q", stepUpdates[0].Action)
 	}
 
 	// htmlMessages should only contain the final response! No tool messages, no init messages.
 	for _, msg := range htmlMessages {
-		if strings.Contains(msg, "Сессия agy CLI создана") {
+		if strings.Contains(msg, "agy CLI session created") {
 			t.Fatalf("init message leaked into htmlMessages: %s", msg)
 		}
-		if strings.Contains(msg, "Команда: echo") {
+		if strings.Contains(msg, "Command: echo") {
 			t.Fatalf("tool message leaked into htmlMessages: %s", msg)
 		}
 	}
@@ -562,11 +562,11 @@ func TestExtractMediaPaths(t *testing.T) {
 	_ = os.WriteFile(vid1, []byte("fake mp4 content"), 0644)
 
 	text := fmt.Sprintf(`
-Вот результаты работы:
-![Вариант 1](file://%s)
-Посмотрите видео демонстрации: [Видео](%s)
-Дубликат не должен отправляться дважды: %s
-Несуществующий файл: ![Missing](/tmp/does_not_exist_12345.png)
+Here are the results:
+![Option 1](file://%s)
+Watch the demo video: [Video](%s)
+Duplicate must not be sent twice: %s
+Missing file: ![Missing](/tmp/does_not_exist_12345.png)
 `, img1, vid1, img1)
 
 	items := extractMediaPaths(text, tmpDir, "", nil)
@@ -574,10 +574,10 @@ func TestExtractMediaPaths(t *testing.T) {
 		t.Fatalf("expected 2 media items, got %d: %v", len(items), items)
 	}
 
-	if items[0].Path != img1 || !strings.Contains(items[0].Caption, "Вариант 1") {
+	if items[0].Path != img1 || !strings.Contains(items[0].Caption, "Option 1") {
 		t.Errorf("unexpected item 0: %+v", items[0])
 	}
-	if items[1].Path != vid1 || !strings.Contains(items[1].Caption, "Видео") {
+	if items[1].Path != vid1 || !strings.Contains(items[1].Caption, "Video") {
 		t.Errorf("unexpected item 1: %+v", items[1])
 	}
 }
@@ -628,8 +628,8 @@ func TestResolveFilePath(t *testing.T) {
 }
 
 func TestStripHTMLTags(t *testing.T) {
-	input := `🖼 <b>Вариант 3: Smart Calendar Spark</b><br><div>Text</div>`
-	expected := `🖼 Вариант 3: Smart Calendar SparkText`
+	input := `🖼 <b>Option 3: Smart Calendar Spark</b><br><div>Text</div>`
+	expected := `🖼 Option 3: Smart Calendar SparkText`
 	res := stripHTMLTags(input)
 	if res != expected {
 		t.Errorf("expected %q, got %q", expected, res)
