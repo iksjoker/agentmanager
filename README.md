@@ -5,65 +5,67 @@
 [![Go](https://img.shields.io/badge/Go-1.22+-00ADD8?style=for-the-badge&logo=go&logoColor=white)](https://golang.org)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows%20%7C%20macOS-0078D6?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/iksjoker/agentmanager)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge)](https://opensource.org/licenses/MIT)
-[![RAM Usage](https://img.shields.io/badge/RAM-~15%20MB-brightgreen?style=for-the-badge)](#-производительность-и-архитектура)
-[![Inbound Ports](https://img.shields.io/badge/Inbound%20Ports-0%20(NAT%20Friendly)-blueviolet?style=for-the-badge)](#-безопасность-и-сетевая-модель)
+[![RAM Usage](https://img.shields.io/badge/RAM-~15%20MB-brightgreen?style=for-the-badge)](#-architecture)
+[![Inbound Ports](https://img.shields.io/badge/Inbound%20Ports-0%20(NAT%20Friendly)-blueviolet?style=for-the-badge)](#-security-and-network-model)
 
-**Полноценное управление AI-разработкой прямо из Telegram: кодинг, рефакторинг, тесты, git-управление и переключение моделей без GUI-интерфейса.**
+**Full-featured remote control for AI software engineering directly from Telegram: coding, refactoring, testing, git inspection, and instant model switching — with zero GUI required.**
 
-[Возможности](#-ключевые-возможности) •
-[Архитектура](#-архитектура) •
-[Команды](#-справочник-команд-telegram) •
-[Быстрый старт](#-быстрый-старт) •
-[Автозапуск (Linux / Windows / macOS)](#-настройка-автозапуска) •
-[Безопасность](#-безопасность-и-сетевая-модель) •
-[FAQ](#-faq-и-решение-проблем)
+[Why AgentManager?](#-why-agentmanager) •
+[Key Features](#-key-features) •
+[Architecture](#-architecture) •
+[Commands](#-telegram-command-reference) •
+[Models](#-supported-models-model) •
+[Quick Start](#-quick-start) •
+[Autostart](#-autostart-setup) •
+[Security](#-security-and-network-model) •
+[FAQ](#-faq-and-troubleshooting)
 
 </div>
 
 ---
 
-## 💡 Зачем нужен AgentManager?
+## 💡 Why AgentManager?
 
-Современные AI-агенты разработки (такие как **Google Antigravity**, **Gemini**, **Claude**) невероятно эффективны, но обычно требуют открытого тяжелого графического интерфейса IDE (Electron/Chromium), постоянного присутствия за монитором и ручного нажатия кнопок подтверждения в терминале.
+Modern AI coding agents (**Google Antigravity**, **Gemini**, **Claude**) are remarkably capable, but they typically require a heavy Electron/Chromium IDE window to stay open, active desktop presence, and manual permission approvals in a local terminal.
 
-**AgentManager** превращает ваш ПК, домашний сервер или удаленную виртуалку в автономную станцию разработки. Он запускается в виде легковесного фонового сервиса на Go и связывает ваш мессенджер с официальным консольным движком **Google Antigravity (`agy` CLI)**.
+**AgentManager** turns your PC, home server, or cloud VM into an autonomous remote engineering workstation. It runs as a lightweight background Go daemon that bridges your Telegram chat with the official **Google Antigravity (`agy` CLI)** engine.
 
-Вы можете лежать на диване, ехать в транспорте или находиться на встрече — и при этом ставить задачи голосом или текстом в Telegram:
-- 📱 *«Создай юнит-тесты для модуля auth и запусти проверку»*
-- 📱 *«Сделай рефакторинг хэндлеров, покажи diff и сделай коммит»*
-- 📱 *«Переключи модель на Claude Sonnet и проверь код на уязвимости»*
+Whether you are away from your desk, commuting, or on mobile, you can assign real engineering tasks directly from Telegram:
+- 📱 *"Add unit tests for the auth module and run the test suite"*
+- 📱 *"Refactor the HTTP handlers, show me the git diff, and verify the build"*
+- 📱 *"Switch to Claude Sonnet and audit the repository for security issues"*
 
-Агент выполнит задачу, протестирует код, покажет статус запускаемых команд в реальном времени и пришлет отчет с `git diff`.
-
----
-
-## 🚀 Ключевые возможности
-
-- ⚡ **100% Headless**: Работает на чистом сервере без X11, Wayland, дисплея или графического интерфейса. Потребляет всего **~15 МБ оперативной памяти** и **0.0% CPU** в режиме ожидания.
-- 🪟 **Нативная кроссплатформенность**: Никаких громоздких Docker-образов или WSL. Нативно компилируется в один автономный бинарник под **Linux**, **Windows** (`.exe`) и **macOS**.
-- 🛠 **Автономные инструменты (`--dangerously-skip-permissions`)**: Агент сам запускает команды в терминале, читает и создает файлы, выполняет сборку и тесты.
-- 📡 **Стриминг событий в реальном времени**: Вы видите в Telegram каждый шаг агента по мере его выполнения (например: `🔧 Команда: go test -v ./... (run_command)`).
-- 🧠 **Управление моделями в 1 клик**: Встроенное меню с инлайн-кнопками для мгновенного переключения между **Orchestrator (Neon)**, **Gemini 4 Neon / Carbon**, **Claude Sonnet / Opus 5.5**, автоматическим обнаружением моделей из `agy models` и локальными моделями **Ollama**.
-- 💬 **Умное управление контекстом**: Автоматическое сохранение истории диалога (`--conversation <id>`), возможность начать с чистого листа (`/new`) или подключиться к сессии Antigravity IDE (`/attach`).
-- 🛡 **Git-контроль и безопасность**: Просмотр изменений на лету (`/diff`) и экстренный откат правок одной командой (`/rollback`).
-- 🔒 **Zero Inbound Ports & Auto-Pairing**: Работает через исходящий HTTPS Long Polling (за NAT, файрволами, без белого IP и без вебхуков). Автоматически привязывается к вашему Telegram ID при первом запуске, блокируя доступ посторонним.
+The agent executes tools autonomously, streams live progress into Telegram, automatically delivers generated images/files back to your chat, and reports results with `git diff`.
 
 ---
 
-## 🏗 Архитектура
+## 🚀 Key Features
+
+- ⚡ **100% Headless**: Runs on any headless server or workstation with no X11, Wayland, display, or IDE GUI. Consumes only **~15 MB RAM** and **0.0% CPU** while idle.
+- 🪟 **Native Cross-Platform Binary**: Compiles to a single static executable for **Linux**, **Windows** (`.exe`), and **macOS** — no Docker or WSL required.
+- 🛠 **Autonomous Tool Execution (`--dangerously-skip-permissions`)**: The agent reads and edits project files, runs builds, executes tests, and manages git autonomously.
+- 📡 **Live Status Tracker & Verbose Mode**: A single dynamically updated status card tracks elapsed time, step count, and current tool actions without notification spam (or toggle per-step streaming via `/mode`).
+- 🧠 **1-Click Model Switching & Dynamic Discovery**: Interactive inline keyboard to switch between **Orchestrator (Neon)**, **Gemini 4 Neon / Carbon**, **Claude Sonnet / Opus 5.5**, **Ollama**, and any model discovered automatically via `agy models`.
+- 💬 **Session Continuity, Replies & Media**: Preserves conversation context across turns (`--conversation <id>`), supports Telegram reply-to-message quote context and photo captions, auto-sends generated images/videos/PDFs, and lets you fetch any file with `/file`.
+- 🛡 **Built-in Git Controls**: Inspect agent changes immediately (`/diff`) or revert uncommitted changes in one command (`/rollback`).
+- 🔒 **Zero Inbound Ports & Auto-Pairing**: Uses outbound HTTPS Long Polling only (works behind NAT, mobile networks, and firewalls without public IPs or webhooks). Automatically locks onto the first authorized Telegram user (`ALLOWED_CHAT_ID`).
+
+---
+
+## 🏗 Architecture
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│                 Ваш Telegram (iOS / Android / Desktop)      │
+│                 Your Telegram (iOS / Android / Desktop)     │
 └──────────────────────────────┬──────────────────────────────┘
-                               │ HTTPS Long Polling (исходящий)
+                               │ Outbound HTTPS Long Polling
                                ▼
 ┌─────────────────────────────────────────────────────────────┐
 │              AgentManager Daemon (Go binary, ~15 MB RAM)    │
 │  - Telegram Poller & Command Dispatcher                     │
 │  - Security Whitelist Guard (ALLOWED_CHAT_ID)               │
-│  - Session & Conversation State Manager                     │
-│  - Dynamic Model Switcher (Inline Keyboards)                │
+│  - Live Status Card & Media Auto-Sender                     │
+│  - Session Manager & Dynamic Model Switcher                 │
 └──────────────┬───────────────────────────────┬──────────────┘
                │                               │
     Headless CLI Engine               IDE Bridge (Fallback)
@@ -78,34 +80,36 @@
                │
                ▼
 ┌─────────────────────────────────────────────────────────────┐
-│           Ваш рабочий проект (AGENT_WORKSPACE)              │
-│      [Исходный код] ── [Git репозиторий] ── [Тесты]         │
+│           Your Project Workspace (AGENT_WORKSPACE)          │
+│       [Source Code] ── [Git Repository] ── [Tests]          │
 └─────────────────────────────────────────────────────────────┘
 ```
 
 ---
 
-## 💬 Как это выглядит в Telegram
+## 💬 Telegram Showcase
 
 ```
-Вы:
-Напиши функцию валидации email и покрой ее тестами через table-driven tests
+You:
+Write an email validation function and cover it with table-driven unit tests
 
 AgentManager:
-⏳ [Orchestrator (Neon)] Обрабатываю запрос...
+⏳ Agent working [00:04] • Orchestrator (Neon) — agy CLI
+Steps: 2
+▶️ Command: go test -v ./...
 
 AgentManager:
-🔧 Команда: go test -v ./... (run_command)
+✅ Completed in 6s (steps: 2 • Orchestrator (Neon) — agy CLI)
 
 AgentManager:
-✅ Готово!
-Я добавил функцию ValidateEmail в файл `validator.go` и создал `validator_test.go`.
-Все 6 тестов успешно пройдены:
+🤖 Agent response:
+Added `ValidateEmail` in `validator.go` and table-driven tests in `validator_test.go`.
+All 6 test cases passed:
 === RUN   TestValidateEmail
 --- PASS: TestValidateEmail (0.00s)
 PASS
 
-Вы:
+You:
 /diff
 
 AgentManager:
@@ -116,85 +120,91 @@ new file mode 100644
 
 ---
 
-## 📋 Справочник команд Telegram
+## 📋 Telegram Command Reference
 
-| Команда | Описание | Пример использования |
+| Command | Description | Example |
 | :--- | :--- | :--- |
-| `<текст>` или `/prompt <текст>` | Отправить задачу агенту. Ход шагов и итоговый ответ транслируются в чат. | `Поправь опечатку в README и запусти линтер` |
-| `/model` или `/models` | Открыть **интерактивное меню с инлайн-кнопками** для выбора модели в 1 клик. | `/model` |
-| `/model <алиас>` | Быстро переключить модель по имени/алиасу или обновить список (`refresh`). | `/model orchestrator-neon`, `/model neon`, `/model claude`, `/model refresh` |
-| `/new` | Начать новый диалог с чистого листа (сбросить контекст сессии). | `/new` |
-| `/status` | Вывести текущий статус демона, модель, ID активной сессии, RAM (RSS) и `git status`. | `/status` |
-| `/diff` | Показать изменения в рабочей директории (`git diff` / `git diff --staged`). | `/diff` |
-| `/rollback` | Экстренно откатить все незакоммиченные изменения агента (`git restore . && git clean -fd`). | `/rollback` |
-| `/stop` или `/kill` | Мгновенно прервать выполняющуюся в данный момент операцию агента. | `/stop` |
-| `/sessions` | Список последних диалогов Antigravity на этом компьютере. | `/sessions` |
-| `/attach [id\|latest]` | Подключиться к существующей сессии Antigravity (по умолчанию к последней). | `/attach latest` |
-| `/reset` | Полный программный сброс сессии и очистка очереди. | `/reset` |
-| `/help` | Вывести интерактивную справку по всем командам. | `/help` |
+| `<text>` or `/prompt <text>` | Send a prompt to the agent (supports replying to earlier messages for quote context and image captions). | `Fix the typo in README and run tests` |
+| `/model` or `/models` | Open the **interactive inline-button menu** to switch models in 1 click. | `/model` |
+| `/model <alias\|id\|refresh>` | Switch model by alias/ID/fuzzy name or refresh available `agy models`. | `/model orchestrator-neon`, `/model neon xhigh`, `/model refresh` |
+| `/file <name_or_path>` | Fetch and send a file, image, video, or PDF from the project or session directory. | `/file validator.go` |
+| `/mode` or `/verbose` | Toggle between Compact mode (single live status card) and Verbose mode (per-step messages). | `/mode` |
+| `/new` | Start a brand-new conversation (clears active session context). | `/new` |
+| `/status` | Show daemon status, active model, session ID, RAM (RSS), and `git status`. | `/status` |
+| `/diff` | Show uncommitted repository changes (`git diff` / `git diff --staged`). | `/diff` |
+| `/rollback` | Emergency revert of uncommitted agent changes (`git restore . && git clean -fd`). | `/rollback` |
+| `/stop` or `/kill` | Immediately terminate the currently running agent process. | `/stop` |
+| `/restart` | Restart the `agent-tg.service` systemd user daemon from Telegram. | `/restart` |
+| `/sessions` | List recent Antigravity conversations on this machine. | `/sessions` |
+| `/attach [id\|latest]` | Attach to an existing Antigravity session (defaults to the most recent). | `/attach latest` |
+| `/reset` | Reset session state and re-initialize the agent manager. | `/reset` |
+| `/help` | Display the interactive command summary. | `/help` |
 
 ---
 
-## 🧩 Поддерживаемые модели (`/model`)
+## 🧩 Supported Models (`/model`)
 
-| Алиас команды | Отображаемое имя | Провайдер | Назначение |
+| Command Alias | Display Name | Provider | Best For |
 | :--- | :--- | :--- | :--- |
-| `orchestrator-neon` *(по умолчанию)* | **Orchestrator (Neon)** | Antigravity CLI | Режим оркестратора для автономного планирования и разработки. |
-| `neon` / `pro` | **Gemini 4 Neon (High)** | Antigravity CLI | Флагманская модель с высоким уровнем рассуждений для сложных задач. |
-| `carbon` / `flash` | **Gemini 4 Carbon (Medium)** | Antigravity CLI | Быстрая и сбалансированная модель для повседневных правок, тестов и скриптов. |
-| `claude` / `sonnet` | **Claude Sonnet 5.5 (Medium)** | Antigravity CLI | Альтернативный интеллектуальный движок для написания чистого кода и тестов. |
-| `opus` | **Claude Opus 5.5 (Medium)** | Antigravity CLI | Модель повышенной мощности от Anthropic для глубокого анализа архитектуры. |
-| `flash-lite` | **Gemini 4 Carbon (Low)** | Antigravity CLI | Режим экономии квот и быстрых точечных ответов. |
-| `ide-pro` | **Antigravity IDE (Gemini Pro)** | IDE Bridge | Мост к открытому графическому окну IDE (если редактор запущен). |
-| `local-qwen` | **Ollama Local (Qwen 2.5)** | Ollama | Полностью локальный режим без использования внешних облачных API. |
+| `orchestrator-neon` *(default)* | **Orchestrator (Neon)** | Antigravity CLI | Autonomous multi-step planning, orchestration, and full-stack coding. |
+| `neon` / `pro` | **Gemini 4 Neon (High)** | Antigravity CLI | Flagship high-reasoning model for complex architecture and debugging. |
+| `carbon` / `flash` | **Gemini 4 Carbon (Medium)** | Antigravity CLI | Fast, balanced model for everyday edits, tests, and scripts. |
+| `claude` / `sonnet` | **Claude Sonnet 5.5 (Medium)** | Antigravity CLI | Alternative Anthropic engine for clean code and refactoring. |
+| `opus` | **Claude Opus 5.5 (Medium)** | Antigravity CLI | Deep reasoning and thorough codebase analysis. |
+| `flash-lite` | **Gemini 4 Carbon (Low)** | Antigravity CLI | Low-latency, quota-friendly quick responses. |
+| `ide-pro` | **Antigravity IDE (Gemini Pro)** | IDE Bridge | Connects to a running Antigravity IDE desktop instance via `agentapi`. |
+| `local-qwen` | **Ollama Local (Qwen 2.5)** | Ollama | Fully offline execution using local weights. |
 
-> 💡 **Автоматическое обнаружение (`agy models`):** при запуске и по команде `/model refresh` (или кнопке «🔄 Обновить список моделей») контроллер автоматически подтягивает все доступные в `agy CLI` модели (например, `gemini-4-neon-xhigh`, `gemini-4-hydrogen-high`, `claude-opus-5-5-high` и др.). Переключаться можно как по точному ID, так и по свободному имени (например, `/model orchestrator neon` или `/model neon xhigh`).
+> 💡 **Automatic Discovery (`agy models`):** On startup and whenever you run `/model refresh` (or tap **🔄 Refresh model list**), AgentManager dynamically loads every model exposed by your installed `agy` CLI (such as `gemini-4-neon-xhigh`, `gemini-4-hydrogen-high`, `claude-opus-5-5-high`, etc.). You can switch using exact IDs or natural-language queries like `/model orchestrator neon` or `/model neon xhigh`.
 
 ---
 
-## 🛠 Быстрый старт
+## 🛠 Quick Start
 
-### Шаг 1. Предварительные требования
+### Step 1. Prerequisites
 1. **Go 1.22+**: [golang.org/dl](https://golang.org/dl/)
-2. **Git**: установлен и доступен в `PATH`.
+2. **Git**: installed and available in `PATH`.
 3. **Google Antigravity CLI (`agy`)**:
    - **Linux / macOS**:
      ```bash
      curl -fsSL https://antigravity.google/cli/install.sh | bash
      ```
-   - **Windows (PowerShell от имени администратора)**:
+   - **Windows (PowerShell)**:
      ```powershell
      irm https://antigravity.google/cli/install.ps1 | iex
      ```
 
-### Шаг 2. Создание Telegram-бота
-1. Откройте в Telegram диалог с [@BotFather](https://t.me/BotFather).
-2. Отправьте команду `/newbot`, укажите имя и username (например, `my_agent_controller_bot`).
-3. Скопируйте полученный **API Token** (вида `123456789:AAFx...`).
+### Step 2. Create a Telegram Bot
+1. Open [@BotFather](https://t.me/BotFather) in Telegram.
+2. Send `/newbot` and follow the prompts to choose a name and username (e.g., `my_agent_controller_bot`).
+3. Copy the **API Token** (e.g., `123456789:AAFx...`).
 
-### Шаг 3. Клонирование и настройка
+### Step 3. Clone and Configure
 ```bash
 git clone https://github.com/iksjoker/agentmanager.git
 cd agentmanager
 cp .env.example .env
 ```
 
-Отредактируйте `.env`:
+Edit `.env`:
 ```ini
-# Токен бота от @BotFather
+# Telegram Bot Token from @BotFather (Required)
 TELEGRAM_BOT_TOKEN="123456789:AAFx..."
 
-# Оставьте пустым! При первом сообщении бот автоматически привяжется к вашему Telegram ID
+# Leave blank on first launch — the bot will auto-pair with the first Telegram user who messages it!
 ALLOWED_CHAT_ID=""
 
-# Абсолютный путь к рабочей папке проекта
+# Absolute path to the workspace directory the agent will work on (Required)
 # Linux / macOS:
 AGENT_WORKSPACE="/home/username/Projects/MyProject"
 # Windows:
 # AGENT_WORKSPACE="C:/Users/username/Projects/MyProject"
+
+# Optional: Set startup model alias or exact agy model ID (defaults to orchestrator-neon)
+# DEFAULT_MODEL="orchestrator-neon"
 ```
 
-### Шаг 4. Сборка и запуск
+### Step 4. Build and Run
 
 #### Linux / macOS:
 ```bash
@@ -208,75 +218,71 @@ go build -o agent-controller.exe .
 .\agent-controller.exe
 ```
 
-> **Авторизация**: Напишите боту в Telegram команду `/start`. Бот запомнит ваш `Chat ID`, сохранит его и будет принимать команды **только от вас**.
+> **Authorization**: Send `/start` to your bot in Telegram. The controller locks onto your `Chat ID` and ignores messages from all other users.
 
 ---
 
-## ⚙️ Настройка автозапуска
+## ⚙️ Autostart Setup
 
-Чтобы бот автоматически поднимался при включении компьютера или сервера (даже без входа в графическую оболочку), настройте демон:
+Configure AgentManager as a background service so it starts automatically on boot (even before desktop login):
 
-### 🐧 Linux (systemd user unit с linger)
-*Не требует прав `sudo`, работает автономно в фоне.*
+### 🐧 Linux (`systemd` user unit with linger)
+*No `sudo` required for running the daemon itself.*
 
-1. **Включите lingering** (позволяет пользовательским службам запускаться при загрузке системы до входа в систему):
+1. **Enable lingering** (allows user services to start on boot and stay alive without an active login session):
    ```bash
    loginctl enable-linger $USER
    ```
-2. **Скопируйте юнит-файл службы**:
+2. **Install the user service unit**:
    ```bash
    mkdir -p ~/.config/systemd/user
    cp agent-tg.service ~/.config/systemd/user/agent-tg.service
    ```
-   *(При необходимости скорректируйте пути в `agent-tg.service` под вашу систему).*
-3. **Активируйте и запустите службу**:
+   *(Review paths in `agent-tg.service` — `%h` automatically expands to your home directory, e.g., `%h/Projects/agentmanager`.)*
+3. **Enable and start the service**:
    ```bash
    systemctl --user daemon-reload
    systemctl --user enable --now agent-tg.service
    ```
-4. **Управление и просмотр логов**:
+4. **Check status and live logs**:
    ```bash
-   # Проверка статуса
    systemctl --user status agent-tg.service
-
-   # Просмотр логов в реальном времени
    journalctl --user -u agent-tg.service -f
    ```
 
 ---
 
-### 🪟 Windows (Автономный запуск в фоне)
+### 🪟 Windows (Native Background Execution)
 
-На Windows сервис компилируется в единый статический файл `agent-controller.exe`, не требующий WSL или дополнительных библиотек.
+On Windows, AgentManager compiles to a single native static executable (`agent-controller.exe`) — no WSL or runtime dependencies needed.
 
-#### Вариант А: Планировщик заданий (Task Scheduler) — Рекомендуется
-Позволяет запускать процесс в скрытом фоновом режиме без постоянно висящего черного окна консоли:
+#### Option A: Windows Task Scheduler (Recommended)
+Runs cleanly in the background at logon with automatic restart on failure:
 
-Запустите PowerShell от имени администратора:
+Run PowerShell as Administrator:
 ```powershell
-$action = New-ScheduledTaskAction -Execute "C:\Path\To\AgentManager\agent-controller.exe" -WorkingDirectory "C:\Path\To\AgentManager"
+$action = New-ScheduledTaskAction -Execute "C:\Path\To\agentmanager\agent-controller.exe" -WorkingDirectory "C:\Path\To\agentmanager"
 $trigger = New-ScheduledTaskTrigger -AtLogOn
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
 Register-ScheduledTask -TaskName "AgentManagerTelegram" -Action $action -Trigger $trigger -Settings $settings
 ```
 
-#### Вариант Б: Папка «Автозагрузка» (Startup)
-1. Нажмите сочетание клавиш `Win + R`, введите `shell:startup` и нажмите **Enter**.
-2. Создайте ярлык для файла `agent-controller.exe` в открывшейся папке.
-3. В свойствах ярлыка в поле «Окно» можно выбрать «Свернутое в значок».
+#### Option B: Startup Folder
+1. Press `Win + R`, enter `shell:startup`, and press **Enter**.
+2. Create a shortcut to `agent-controller.exe` in the Startup folder.
+3. (Optional) Set the shortcut's Run mode to **Minimized**.
 
-#### Вариант В: Служба Windows через NSSM
-Для работы в качестве полноценной системной службы Windows:
+#### Option C: Windows Service via NSSM
 ```cmd
-nssm.exe install AgentManager "C:\Path\To\AgentManager\agent-controller.exe"
-nssm.exe set AgentManager AppDirectory "C:\Path\To\AgentManager"
+nssm.exe install AgentManager "C:\Path\To\agentmanager\agent-controller.exe"
+nssm.exe set AgentManager AppDirectory "C:\Path\To\agentmanager"
 nssm.exe start AgentManager
 ```
 
 ---
 
-### 🍏 macOS (launchd)
-Создайте файл `~/Library/LaunchAgents/com.agentmanager.telegram.plist`:
+### 🍏 macOS (`launchd`)
+Create `~/Library/LaunchAgents/com.agentmanager.telegram.plist`:
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -286,10 +292,10 @@ nssm.exe start AgentManager
     <string>com.agentmanager.telegram</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/Users/username/Projects/AgentManager/agent-controller</string>
+        <string>/Users/username/Projects/agentmanager/agent-controller</string>
     </array>
     <key>WorkingDirectory</key>
-    <string>/Users/username/Projects/AgentManager</string>
+    <string>/Users/username/Projects/agentmanager</string>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
@@ -297,75 +303,74 @@ nssm.exe start AgentManager
 </dict>
 </plist>
 ```
-Загрузите службу:
+Load the agent:
 ```bash
 launchctl load ~/Library/LaunchAgents/com.agentmanager.telegram.plist
 ```
 
 ---
 
-## 🔒 Безопасность и сетевая модель
+## 🔒 Security and Network Model
 
-### 1. Исходящий HTTPS Long Polling (Zero Open Ports)
-В отличие от многих ботов, требующих вебхуков, публичных `https://` доменов, Let's Encrypt и проброса портов на роутере:
-- AgentManager **не слушает входящие сетевые порты**.
-- Все сетевые запросы исключительно исходящие к официальным серверам Telegram API (`api.telegram.org:443`).
-- Бот беспрепятственно работает из-за любого NAT, мобильного интернета (4G/5G) или корпоративного файрвола.
+### 1. Outbound HTTPS Long Polling (Zero Open Ports)
+Unlike webhook-based bots that require public domains, TLS certificates, and router port forwarding:
+- AgentManager **never opens or listens on any inbound network ports**.
+- All communication uses outbound HTTPS connections to `api.telegram.org:443`.
+- Works seamlessly behind NAT, residential ISPs, mobile hotspots, and corporate firewalls.
 
-### 2. Whitelist Авторизация (Auto-Pairing)
-- В переменной `ALLOWED_CHAT_ID` указывается числовой ID доверенного пользователя Telegram.
-- Если переменная оставлена пустой, первый пользователь, отправивший команду боту, становится его владельцем.
-- Все сообщения и команды от любых других аккаунтов или групп немедленно игнорируются, исключая несанкционированный доступ к вашей файловой системе и терминалу.
+### 2. Whitelist Authorization (Auto-Pairing)
+- `ALLOWED_CHAT_ID` restricts control to a single numeric Telegram user ID.
+- If `ALLOWED_CHAT_ID` is empty at startup, the first Telegram user to message the bot is automatically paired as the owner.
+- All subsequent messages and inline button callbacks from any other user or group are dropped.
 
-### 3. Автономный доступ и Git Hygiene
-- Агент запускает `agy` с флагом `--dangerously-skip-permissions`, позволяя ему автономно редактировать файлы и тестировать код без постоянных блокирующих подтверждений в терминале.
-- **Рекомендация**: Всегда держите рабочую папку под управлением `git`. Перед масштабными промптами делайте коммит, а в случае непредвиденных действий агента вы всегда можете мгновенно нажать `/rollback` или `/diff`.
+### 3. Autonomous Permissions and Git Hygiene
+- `agy` runs with `--dangerously-skip-permissions` so tasks do not stall waiting for interactive terminal confirmations.
+- **Best practice**: Keep your `AGENT_WORKSPACE` under Git version control and commit clean checkpoints before large tasks so `/diff` and `/rollback` always have a clean baseline.
 
 ---
 
-## ❓ FAQ и решение проблем
+## ❓ FAQ and Troubleshooting
 
-### 1. Бот не запускается после перезагрузки Linux?
-Убедитесь, что для вашего пользователя включен systemd linger:
+### 1. Why didn't the bot start after rebooting Linux?
+Ensure `systemd` user lingering is enabled for your account:
 ```bash
 loginctl enable-linger $USER
 ```
-Без этого systemd завершает пользовательские демоны сразу после закрытия SSH-сессии или выхода из GUI.
+Without linger, `systemd` stops user units when no SSH or desktop login session is active.
 
-### 2. Ошибка: `agy: command not found`?
-Убедитесь, что утилита `agy` доступна в переменной `$PATH`. В юните `agent-tg.service` явно прописана директива:
+### 2. Error: `agy: command not found`
+Ensure `agy` is on `$PATH` in your service environment. In `agent-tg.service`:
 ```ini
-Environment=PATH=/usr/local/bin:/usr/bin:/bin:/home/your-user/.local/bin
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:%h/.local/bin:%h/.gemini/antigravity/bin
 ```
-На Windows путь к `agy.cmd` обычно находится в `%USERPROFILE%\AppData\Local\Programs\Antigravity\bin` или `%USERPROFILE%\.local\bin`.
+On Windows, `agy.cmd` is typically located in `%USERPROFILE%\AppData\Local\Programs\Antigravity\bin` or `%USERPROFILE%\.local\bin`.
 
-### 3. Можно ли управлять несколькими компьютерами через одного бота?
-**Не рекомендуется использовать один и тот же Telegram Bot Token на двух машинах одновременно.** 
-Telegram API Long Polling допускает только одно активное соединение на один токен: если запустить два процесса с одним токеном, они начнут перехватывать сообщения друг у друга («состояние гонки»).
+### 3. Can I control multiple machines using the same Telegram bot token?
+**No — do not share one Telegram bot token across multiple concurrent machines.**  
+Telegram Bot API Long Polling (`getUpdates`) only supports a single active consumer per bot token; running two instances with the same token causes them to steal updates from each other.
 
-**Правильное решение:**
-Создайте у `@BotFather` отдельного бота для каждой машины:
-- `@my_laptop_agent_bot` — для ноутбука.
-- `@my_workstation_agent_bot` — для основного рабочего ПК.
-- `@my_server_agent_bot` — для домашнего сервера или VPS.
+**Recommended setup:** Create a dedicated bot via `@BotFather` for each machine:
+- `@my_laptop_agent_bot` — laptop
+- `@my_workstation_agent_bot` — desktop workstation
+- `@my_server_agent_bot` — home server or VPS
 
-### 4. Как скомпилировать бинарник для Windows, находясь на Linux?
-Go поддерживает простую кросс-компиляцию из коробки:
+### 4. How do I cross-compile the Windows `.exe` from Linux or macOS?
+Go supports cross-compilation natively:
 ```bash
 GOOS=windows GOARCH=amd64 go build -o agent-controller.exe .
 ```
 
 ---
 
-## 🧪 Запуск тестов
+## 🧪 Running Tests
 
-Проект покрыт автоматическими тестами:
+Run the full unit test suite:
 ```bash
 go test -v ./...
 ```
 
 ---
 
-## 📄 Лицензия
+## 📄 License
 
-Проект распространяется под свободной лицензией **[MIT](LICENSE)**. Вы можете свободно использовать, модифицировать и распространять его в коммерческих и некоммерческих целях.
+This project is licensed under the **[MIT License](LICENSE)**.
